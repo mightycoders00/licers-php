@@ -1,0 +1,14 @@
+{
+  "name": "licers/licers",
+  "description": "License keys for PHP apps and WordPress plugins: Ed25519-signed checks, device limits, entitlements, offline files, floating seats. Free, with Licers.",
+  "type": "library",
+  "license": "MIT",
+  "keywords": ["license", "license-key", "licensing", "software-licensing", "wordpress", "ed25519", "laravel"],
+  "homepage": "https://licers.com/sdk/php",
+  "support": { "email": "support@licers.com", "docs": "https://licers.com/docs" },
+  "authors": [{ "name": "Licers", "email": "support@licers.com", "homepage": "https://licers.com" }],
+  "require": { "php": ">=7.4", "ext-json": "*", "ext-sodium": "*" },
+  "suggest": { "ext-curl": "Used for requests when available" },
+  "autoload": { "classmap": ["src/"] },
+  "scripts": { "test": "php tests/run.php" }
+}

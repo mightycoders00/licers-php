@@ -1,0 +1,96 @@
+<?php
+declare(strict_types=1);
+
+namespace Licers;
+
+/**
+ * A held floating seat, for command-line tools and workers. PHP has no background
+ * thread, so call keepAlive() in your loop, at least once a minute: it asks the server
+ * only when a heartbeat is due.
+ */
+final class FloatingSession
+{
+    private const GRACE = 30;
+
+    /** @var LicenseClient */
+    private $client;
+    /** @var Lease|null */
+    private $lease;
+    /** @var float */
+    private $next = 0.0;
+    /** @var float after this an unconfirmed seat is given up */
+    private $deadline = 0.0;
+    /** @var int */
+    private $interval;
+    /** @var string|null */
+    private $lost;
+    /** @var int */
+    public $seatsUsed;
+    /** @var int */
+    public $seatsMax;
+
+    public function __construct(LicenseClient $client, Lease $lease)
+    {
+        $this->client = $client;
+        $this->lease = $lease;
+        $this->seatsUsed = $lease->seatsUsed;
+        $this->seatsMax = $lease->seatsMax;
+        $this->interval = max(15, $lease->interval);
+        $this->extend($lease->expiresAt);
+    }
+
+    public function __destruct()
+    {
+        $this->stop();
+    }
+
+    /** No network. */
+    public function active(): bool
+    {
+        return $this->lease !== null && self::clock() < $this->deadline;
+    }
+
+    /** Send a heartbeat if one is due. Throws SeatUnavailableException once the seat is gone. */
+    public function keepAlive(): void
+    {
+        if ($this->lease !== null && self::clock() >= $this->next) {
+            [$state, $end] = $this->client->heartbeat($this->lease->leaseId);
+            if ($state === 'held') {
+                $this->extend((string) $end);
+            } elseif ($state === 'lost') {
+                $this->lease = null;
+                $this->lost = 'The seat was taken back by the server.';
+            } else {
+                $this->next = self::clock() + min(10, $this->interval);
+            }
+        }
+        if (!$this->active()) {
+            throw new SeatUnavailableException($this->lost ?? 'The seat could not be renewed.');
+        }
+    }
+
+    /** Free the seat. */
+    public function stop(): void
+    {
+        if ($this->lease !== null) {
+            $id = $this->lease->leaseId;
+            $this->lease = null;
+            $this->lost = 'The session was stopped.';
+            $this->client->release($id);
+        }
+    }
+
+    // From the length the server gave, on a clock that can't be set back.
+    private function extend(string $end): void
+    {
+        $t = strtotime($end);
+        $left = $t === false ? 2 * $this->interval : max(0, min($t - time(), 86400));
+        $this->deadline = self::clock() + max($left, $this->interval) + self::GRACE;
+        $this->next = self::clock() + $this->interval;
+    }
+
+    private static function clock(): float
+    {
+        return hrtime(true) / 1e9;
+    }
+}

@@ -1,0 +1,323 @@
+# Licers for PHP
+
+License keys for PHP apps and WordPress plugins. Every answer is Ed25519-signed with your account key and
+checked in your app, so a fake or replayed license server is refused. No dependencies. Free, with
+[Licers](https://licers.com).
+
+[Guide](https://licers.com/sdk/php) · [WordPress](https://licers.com/sdk/wordpress) · [Create an account](https://app.licers.com/register)
+
+```sh
+composer require licers/licers
+```
+
+PHP 7.4+ with sodium (part of PHP). Without Composer, `require 'autoload.php';`.
+
+## Websites
+
+In PHP every request starts from nothing. `validateCached()` asks the server at most once an hour, checks the
+signature of the stored answer on every request, and keeps going through an outage:
+
+```php
+$client = new Licers\LicenseClient('YOUR_PUBLIC_KEY', [
+    'product_id' => 'YOUR_PRODUCT_ID',
+    'hwid' => Licers\Device::site('https://customer-site.example'),   // one website is one device
+]);
+$result = $client->validateCached($key, '/path/outside/web/root/license.json');
+```
+
+## WordPress plugins
+
+[`wordpress/licers-wordpress.php`](wordpress/licers-wordpress.php) is one file without dependencies: license page,
+checks twice a day, entitlements and automatic updates. Its header shows how to use it.
+
+Your public key and product id are on the dashboard’s [Integration](https://app.licers.com/developers/integration) page. The public key is safe to ship inside your app. Each example below is a complete file.
+
+## Check a key
+
+Run this when your app starts. The first check binds the device to the key; past the key’s device limit a new device is refused.
+
+In the dashboard: create a product, then a license key for it.
+
+```php
+<?php
+require __DIR__ . '/vendor/autoload.php';
+
+use Licers\LicenseClient;
+use Licers\LicenseException;
+use Licers\NetworkException;
+
+$client = new LicenseClient('YOUR_PUBLIC_KEY', [   // safe to ship inside your app
+    'product_id' => 'YOUR_PRODUCT_ID',   // your product: refuses keys for your other products
+    'app_version' => '2.4.1',   // shows in Analytics -> App versions
+]);
+$key = 'XXXX-XXXX-XXXX-XXXX';   // the customer's license key
+
+try {
+    $result = $client->validate($key);
+} catch (NetworkException $e) {
+    // Offline, or the server is down. That is not "unlicensed": try again, or
+    // allow a few days since the last good check (validateCached does that).
+    echo 'Could not reach the license server. Please try again.', PHP_EOL;
+    exit(1);
+} catch (LicenseException $e) {
+    // A forged or replayed answer, or a key for another of your products.
+    echo 'License check failed: ', $e->getMessage(), PHP_EOL;
+    exit(1);
+}
+
+if (!$result->valid) {
+    // Expired, revoked, device limit reached... the server says which.
+    echo 'Not licensed: ', $result->error, PHP_EOL;
+    exit(1);
+}
+
+echo 'Licensed. Expires: ', $result->expiresAt ?? 'never', PHP_EOL;
+```
+
+- A refused key is a normal answer with a message. An unreachable server is an error: never treat it as “unlicensed”.
+
+`validate` returns a result with `valid === false` when the server refuses the key. Everything else is an exception.
+
+## Entitlements
+
+Switch features on per key: true/false, numbers or text. They come from the signed answer.
+
+In the dashboard: set Entitlements (JSON) on the key or on its plan, for example {"pro": true, "seats": 5}.
+
+```php
+<?php
+require __DIR__ . '/vendor/autoload.php';
+
+use Licers\LicenseClient;
+
+$client = new LicenseClient('YOUR_PUBLIC_KEY', [   // safe to ship inside your app
+    'product_id' => 'YOUR_PRODUCT_ID',   // your product: refuses keys for your other products
+    'app_version' => '2.4.1',   // shows in Analytics -> App versions
+]);
+$key = 'XXXX-XXXX-XXXX-XXXX';   // the customer's license key
+
+$result = $client->validate($key);   // first: this activates the device on the key
+if (!$result->valid) {
+    echo 'Not licensed: ', $result->error, PHP_EOL;
+    exit(1);
+}
+
+// Entitlements of this key, for example ['pro' => true, 'seats' => 5, 'tier' => 'gold'].
+// They are read from the signed copy, so nobody can edit them on the way.
+if ($result->feature('pro') === true) {
+    echo 'Pro features unlocked', PHP_EOL;
+}
+
+$seats = $result->feature('seats', 1);        // 1 when the key has no "seats"
+$tier = $result->feature('tier', 'basic');
+echo 'Seats: ', $seats, ' Tier: ', $tier, ' All: ', json_encode($result->features), PHP_EOL;
+```
+
+- Compare with true exactly. The text "false" is not the same as false.
+
+## Offline file
+
+Check a signed .lic file with no internet at all, for air-gapped machines. Signature, product, expiry, device and operating system are all checked on the computer.
+
+1. Your app shows its device id, and the customer sends it to you.
+2. License keys → ⋯ → Offline license file: paste the device id, set how many days it lasts, download the .lic file.
+3. Send it to the customer. Your app reads it from disk.
+
+```php
+<?php
+require __DIR__ . '/vendor/autoload.php';
+
+use Licers\Device;
+use Licers\LicenseClient;
+use Licers\LicenseException;
+use Licers\SignatureException;
+
+// 1. Show this to the customer. They send it to you, and you create the file
+//    for that device: License keys -> ... -> Offline license file.
+echo 'Device id: ', Device::id(), PHP_EOL;
+
+// 2. The customer saves the file next to your app. No network is used here.
+try {
+    $license = LicenseClient::verifyOffline('YOUR_PUBLIC_KEY', 'license.lic', [
+        'product_id' => 'YOUR_PRODUCT_ID',   // your product
+    ]);
+} catch (SignatureException $e) {
+    echo 'The license file is missing, damaged or was edited.', PHP_EOL;
+    exit(1);
+} catch (LicenseException $e) {
+    echo 'License file refused: ', $e->getMessage(), PHP_EOL;   // expired, other device, OS or product
+    exit(1);
+}
+
+// 3. Use it. It never returns an invalid license: it throws instead.
+echo 'Licensed to: ', $license->customer, ' Expires (unix time): ', $license->expiresAt ?? 'never', PHP_EOL;
+if ($license->feature('pro') === true) {
+    echo 'Pro features unlocked', PHP_EOL;
+}
+```
+
+- Revoking a key can’t reach a file you already sent, so give files a short life.
+- The expiry uses the computer’s own clock.
+- A blank device id makes a file that works on any computer.
+
+## Usage credits
+
+Meter what the customer does: “100 exports”, “5,000 AI calls a month”. Spending is all or nothing.
+
+In the dashboard: give the key a credit limit, and a daily or monthly refill if you want one.
+
+```php
+<?php
+require __DIR__ . '/vendor/autoload.php';
+
+use Licers\LicenseClient;
+use Licers\UsageExceededException;
+
+$client = new LicenseClient('YOUR_PUBLIC_KEY', [   // safe to ship inside your app
+    'product_id' => 'YOUR_PRODUCT_ID',   // your product: refuses keys for your other products
+    'app_version' => '2.4.1',   // shows in Analytics -> App versions
+]);
+$key = 'XXXX-XXXX-XXXX-XXXX';   // the customer's license key
+
+$result = $client->validate($key);   // first: this activates the device on the key
+if (!$result->valid) {
+    echo 'Not licensed: ', $result->error, PHP_EOL;
+    exit(1);
+}
+
+echo 'Left: ', $client->getUsage($key)->remaining ?? 'no limit', PHP_EOL;   // reads only
+
+try {
+    $usage = $client->recordUsage($key, 1);   // spend 1 credit, all or nothing
+    echo 'Done. ', $usage->remaining ?? 'Unlimited', ' credits left', PHP_EOL;
+} catch (UsageExceededException $e) {
+    echo 'Out of credits. Refill: ', $e->usage['resets_at'] ?? 'buy more', PHP_EOL;
+}
+```
+
+- Check the key on this device first.
+- After a network error the credits may already be spent: read the balance before trying again.
+
+## Remote variables
+
+Values you change in the dashboard without shipping an update: a link, a message, a switch.
+
+In the dashboard: add them on the Remote Variables page.
+
+```php
+<?php
+require __DIR__ . '/vendor/autoload.php';
+
+use Licers\LicenseClient;
+
+$client = new LicenseClient('YOUR_PUBLIC_KEY', [   // safe to ship inside your app
+    'product_id' => 'YOUR_PRODUCT_ID',   // your product: refuses keys for your other products
+    'app_version' => '2.4.1',   // shows in Analytics -> App versions
+]);
+$key = 'XXXX-XXXX-XXXX-XXXX';   // the customer's license key
+
+$result = $client->validate($key);   // first: this activates the device on the key
+if (!$result->valid) {
+    echo 'Not licensed: ', $result->error, PHP_EOL;
+    exit(1);
+}
+
+// Values you set on the Remote Variables page. Signed, and only for valid keys.
+$url = $client->getVariable($key, 'download_url');       // null when it isn't set
+$theme = $client->getVariable($key, 'theme', 'dark');    // or your own default
+$everything = $client->getVariables($key);               // all this key may see
+
+echo $url, ' ', $theme, ' ', json_encode($everything, JSON_UNESCAPED_SLASHES), PHP_EOL;
+```
+
+- Check the key on this device first.
+- Values are text. A product’s value wins over one for all products.
+
+## Floating seats
+
+Let only N people run the app at the same time, on any computers.
+
+In the dashboard: set Max concurrent sessions on the key.
+
+```php
+<?php
+require __DIR__ . '/vendor/autoload.php';
+
+use Licers\LicenseClient;
+use Licers\SeatUnavailableException;
+
+$client = new LicenseClient('YOUR_PUBLIC_KEY', [   // safe to ship inside your app
+    'product_id' => 'YOUR_PRODUCT_ID',   // your product: refuses keys for your other products
+    'app_version' => '2.4.1',   // shows in Analytics -> App versions
+]);
+$key = 'XXXX-XXXX-XXXX-XXXX';   // the customer's license key
+
+try {
+    $seat = $client->session($key);
+    echo 'Seat taken: ', $seat->seatsUsed, ' of ', $seat->seatsMax, PHP_EOL;
+
+    foreach (['job 1', 'job 2'] as $job) {
+        // ... your work runs here. Call this at least once a minute: it sends the
+        // heartbeat when one is due, and throws once the seat is gone.
+        $seat->keepAlive();
+    }
+
+    $seat->stop();   // frees the seat for someone else
+} catch (SeatUnavailableException $e) {
+    echo 'No seat: ', $e->getMessage(), PHP_EOL;
+}
+```
+
+- If the server can’t be reached, the seat is kept until its last signed expiry and then given up.
+- A crashed app frees its seat by itself after the session timeout.
+
+## Updates
+
+Tell the customer about a new version. Only a valid, active key is given the download link.
+
+In the dashboard: add the version and its download link on the Releases page.
+
+```php
+<?php
+require __DIR__ . '/vendor/autoload.php';
+
+use Licers\LicenseClient;
+
+$client = new LicenseClient('YOUR_PUBLIC_KEY', [   // safe to ship inside your app
+    'product_id' => 'YOUR_PRODUCT_ID',   // your product: refuses keys for your other products
+    'app_version' => '2.4.1',   // shows in Analytics -> App versions
+]);
+$key = 'XXXX-XXXX-XXXX-XXXX';   // the customer's license key
+
+$update = $client->checkUpdate($key, '2.4.1', 'stable');   // or 'beta'
+
+if ($update->updateAvailable) {
+    echo 'New version: ', $update->version, PHP_EOL;
+    echo "What's new: ", $update->notes, PHP_EOL;
+    // The answer is signed, but downloadUrl and notes are not: check the URL is
+    // on your own host, and verify the file against a hash you publish.
+    echo 'Download: ', $update->downloadUrl, PHP_EOL;
+} else {
+    echo 'You have the latest version.', PHP_EOL;
+}
+```
+
+- The answer is signed, including “no update”. The download link is not: check its host and the file’s hash.
+
+## Errors
+
+| Error | Meaning |
+|---|---|
+| `NetworkException` | Server unreachable: retry, or apply a grace period |
+| `ServerException` | The server answered 5xx: an outage, not a verdict on the key |
+| `SignatureException` | Signature or nonce check failed: forged, edited or replayed (or a damaged license file) |
+| `ProductMismatchException` | Correctly signed, but for another of your products |
+| `InvalidLicenseException` | The server (or an offline file) refused the key |
+| `UsageExceededException` | Not enough credits; nothing was spent |
+| `SeatUnavailableException` | No free floating seat, or a held seat was lost |
+| `ProtocolException` | Not a usable reply (a proxy or captive portal; redirects are never followed) |
+
+## Tests
+
+`php tests/run.php` in the [Licers repository](https://licers.com) uses a fake server that signs with a real key and
+misbehaves on purpose: forged, replayed and unsigned answers, the wrong product, outages, redirects and damaged files.

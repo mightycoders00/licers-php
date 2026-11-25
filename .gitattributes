@@ -1,0 +1,3 @@
+* text eol=lf
+/tests export-ignore
+/release.mjs export-ignore
