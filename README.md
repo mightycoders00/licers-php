@@ -160,6 +160,36 @@ if ($license->feature('pro') === true) {
 - The expiry uses the computer’s own clock.
 - A blank device id makes a file that works on any computer.
 
+## Sign in with email
+
+Instead of a key: the customer signs in to the customer portal with the email on
+their license and approves this site or computer. The token works wherever a key
+does. Turn on "Sign in with email" for the product on the Products page first;
+set the `product_id` option.
+
+```php
+$s = $client->startSignIn();             // show $s->code, link to $s->url
+$_SESSION['licers_poll'] = $s->poll;      // a web page: keep it on the server, never show it
+// ... on each later page view:
+$token = $client->resumeSignIn($_SESSION['licers_poll'])->check();   // null until approved
+// in a script, instead: $token = $s->wait();
+$result = $client->validate($token);     // keep the token, use it instead of the key
+if ($result->signedOut) { /* signed out in the portal or dashboard: forget it, sign in again */ }
+$client->signOut($token);                // your site's "Sign out"
+```
+
+Calls throw `SignedOutException` (an `InvalidLicenseException`) when the
+sign-in has ended. Checking can end with `SignInDeniedException` or
+`SignInExpiredException`.
+
+## License server (no internet)
+
+For networks without internet, the customer runs the free Licers License Server
+(https://licers.com/docs#license-server). Point the client at it with `'api_url' => 'http://licensing-pc:8090'`
+and `'product_id'`, then `validate('')` (the key can be empty). The
+SDK checks the server's file with your public key; entitlements, end date and
+seat limit come from that file.
+
 ## Usage credits
 
 Meter what the customer does: “100 exports”, “5,000 AI calls a month”. Spending is all or nothing.

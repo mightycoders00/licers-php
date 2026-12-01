@@ -6,7 +6,7 @@ spl_autoload_register(static function ($class) {
     }
     static $all = null;
     if ($all === null) {
-        $all = ['Exceptions' => ['LicenseException', 'NetworkException', 'ServerException', 'ProtocolException', 'SignatureException', 'InvalidLicenseException', 'ProductMismatchException', 'UsageExceededException', 'SeatUnavailableException', 'ConfigException'],
+        $all = ['Exceptions' => ['LicenseException', 'NetworkException', 'ServerException', 'ProtocolException', 'SignatureException', 'InvalidLicenseException', 'ProductMismatchException', 'UsageExceededException', 'SeatUnavailableException', 'ConfigException', 'SignedOutException', 'SignInException', 'SignInDeniedException', 'SignInExpiredException'],
             'Results' => ['ValidationResult', 'Usage', 'Lease', 'UpdateInfo', 'OfflineLicense']];
     }
     $name = substr($class, 7);

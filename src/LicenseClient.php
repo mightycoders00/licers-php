@@ -10,7 +10,7 @@ namespace Licers;
  */
 final class LicenseClient
 {
-    public const VERSION = '1.0.0';
+    public const VERSION = '1.1.0';
     public const DEFAULT_API = 'https://licers.com';
     private const MAX_ANSWER = 1048576;
 
@@ -32,6 +32,8 @@ final class LicenseClient
     private $onNotice;
     /** @var array<string,bool> */
     private static $noticed = [];
+    /** @var array<string,array<string,mixed>> server files already checked */
+    private $serverFiles = [];
 
     /**
      * @param array{product_id?:string,app_version?:string,hwid?:string,api_url?:string,timeout?:float|int,transport?:callable,on_notice?:callable} $options
@@ -120,7 +122,7 @@ final class LicenseClient
     {
         $hwid = $this->device();
         $n = self::nonce();
-        $body = ['key' => $key, 'hwid' => $hwid, 'nonce' => $n, 'device_name' => substr((string) (strncmp($hwid, 'site:', 5) === 0 ? substr($hwid, 5) : php_uname('n')), 0, 100), 'platform' => PHP_OS_FAMILY . ' ' . php_uname('r')];
+        $body = $this->pinned(self::keyBody($key) + ['hwid' => $hwid, 'nonce' => $n, 'device_name' => substr((string) (strncmp($hwid, 'site:', 5) === 0 ? substr($hwid, 5) : php_uname('n')), 0, 100), 'platform' => PHP_OS_FAMILY . ' ' . php_uname('r')]);
         if ($this->appVersion !== null) {
             $body['app_version'] = $this->appVersion;
         }
@@ -129,6 +131,13 @@ final class LicenseClient
         $r->raw = $d;
         if ($status !== 200 || ($d['valid'] ?? null) !== true) {
             $r->error = isset($d['error']) && is_string($d['error']) ? $d['error'] : 'License is not valid';
+            $r->signedOut = ($d['signed_out'] ?? null) === true;
+            return [$r, null];
+        }
+        try {
+            $this->answerKey($d);
+        } catch (InvalidLicenseException $e) {
+            $r->error = $e->getMessage();
             return [$r, null];
         }
         if (($d['nonce'] ?? null) !== $n) {
@@ -139,7 +148,7 @@ final class LicenseClient
         $this->signedValidation($d, $hwid);
         $this->fill($r, $d, $hwid);
         $answer = [];
-        foreach (['product_id', 'expires_at', 'nonce', 'issued_at', 'features_b64', 'signature'] as $f) {
+        foreach (['product_id', 'expires_at', 'nonce', 'issued_at', 'features_b64', 'signature', 'server_file'] as $f) {
             $answer[$f] = $d[$f] ?? null;
         }
         return [$r, $answer];
@@ -155,7 +164,7 @@ final class LicenseClient
             throw new SignatureException('Response has no usable timestamp');
         }
         $msg = implode('|', ['pylicense.v2', self::part($d['product_id'] ?? null), $hwid, self::part($d['expires_at'] ?? null), self::part($d['nonce'] ?? null), (string) $d['issued_at'], self::part($d['features_b64'] ?? null)]);
-        if (!self::verify($this->pk, $msg, $d['signature'])) {
+        if (!self::verify($this->answerKey($d)[0], $msg, $d['signature'])) {
             throw new SignatureException('Signature verification failed — response may be forged');
         }
     }
@@ -171,6 +180,13 @@ final class LicenseClient
         $r->expiresAt = isset($d['expires_at']) && is_string($d['expires_at']) && $d['expires_at'] !== '' ? $d['expires_at'] : null;
         $r->features = $features;
         $r->issuedAt = $d['issued_at'];
+        $file = $this->answerKey($d)[1];
+        if ($file !== null) {
+            // From a local license server, the file decides entitlements and end date.
+            $r->features = $file['features'];
+            $r->expiresAt = gmdate('Y-m-d\TH:i:s.000\Z', $file['expires_at']);
+            return;
+        }
         $r->usage = $this->validateUsage($d, $hwid);
         $r->notice = $this->notice($d);
     }
@@ -243,13 +259,13 @@ final class LicenseClient
         }
         $hwid = $this->device();
         $n = self::nonce();
-        [$status, $d] = $this->post('/api/v1/usage', ['key' => $key, 'hwid' => $hwid, 'amount' => $amount, 'nonce' => $n]);
+        [$status, $d] = $this->post('/api/v1/usage', self::keyBody($key) + ['hwid' => $hwid, 'amount' => $amount, 'nonce' => $n]);
         if ($status !== 200) {
             $msg = isset($d['error']) && is_string($d['error']) ? $d['error'] : 'Usage could not be recorded';
             if (($d['code'] ?? null) === 'usage_exceeded') {
                 throw new UsageExceededException($msg, is_array($d['usage'] ?? null) ? $d['usage'] : []);
             }
-            throw new InvalidLicenseException($msg);
+            throw self::refusal($d, $msg);
         }
         $limit = $d['limit'] ?? null;
         if (!is_int($d['used'] ?? null) || !is_int($d['amount'] ?? null) || !($limit === null || is_int($limit))) {
@@ -280,13 +296,13 @@ final class LicenseClient
     {
         $hwid = $this->device();
         $n = self::nonce();
-        $body = ['key' => $key, 'hwid' => $hwid, 'nonce' => $n];
+        $body = self::keyBody($key) + ['hwid' => $hwid, 'nonce' => $n];
         if ($names !== null) {
             $body['names'] = array_values(array_map('strval', $names));
         }
         [$status, $d] = $this->post('/api/v1/variables', $body);
         if ($status !== 200) {
-            throw new InvalidLicenseException(isset($d['error']) && is_string($d['error']) ? $d['error'] : 'Variables could not be fetched');
+            throw self::refusal($d, 'Variables could not be fetched');
         }
         $b64 = self::part($d['vars_b64'] ?? null);
         $this->signed($d, ['pylicense.vars.v1', $d['product_id'] ?? null, $hwid, $b64, $n], $n, 'Variables');
@@ -308,16 +324,20 @@ final class LicenseClient
     {
         $hwid = $this->device();
         $n = self::nonce();
-        [$status, $d] = $this->post('/api/v1/lease', ['key' => $key, 'hwid' => $hwid, 'nonce' => $n]);
+        [$status, $d] = $this->post('/api/v1/lease', $this->pinned(self::keyBody($key) + ['hwid' => $hwid, 'nonce' => $n]));
         $error = isset($d['error']) && is_string($d['error']) ? $d['error'] : null;
         if ($status === 409) {
             throw new SeatUnavailableException($error ?: 'All concurrent sessions are in use');
         }
         if ($status !== 200) {
-            throw new InvalidLicenseException($error ?: 'Could not take a seat');
+            throw self::refusal($d, 'Could not take a seat');
         }
         $seats = is_array($d['seats'] ?? null) ? $d['seats'] : [];
         $this->signed($d, ['pylicense.lease.v1', $d['product_id'] ?? null, $hwid, $d['lease_id'] ?? null, $d['expires_at'] ?? null, $n, $seats['used'] ?? null, $seats['max'] ?? null], $n, 'Lease');
+        $file = $this->answerKey($d)[1];
+        if ($file !== null && (!is_int($seats['max'] ?? null) || $seats['max'] > $file['seats'])) {
+            throw new SignatureException('The license server claims more seats than its file allows');
+        }
         $this->checkProduct($d['product_id'] ?? null);
         $l = new Lease();
         $l->leaseId = self::part($d['lease_id']);
@@ -381,9 +401,9 @@ final class LicenseClient
     public function checkUpdate(string $key, string $currentVersion, string $channel = 'stable'): UpdateInfo
     {
         $n = self::nonce();
-        [$status, $d] = $this->post('/api/v1/update', ['key' => $key, 'current_version' => $currentVersion, 'channel' => $channel, 'nonce' => $n]);
+        [$status, $d] = $this->post('/api/v1/update', self::keyBody($key) + ['current_version' => $currentVersion, 'channel' => $channel, 'nonce' => $n]);
         if ($status !== 200) {
-            throw new InvalidLicenseException(isset($d['error']) && is_string($d['error']) ? $d['error'] : 'Update check failed');
+            throw self::refusal($d, 'Update check failed');
         }
         $size = $d['size'] ?? 0;
         if (!is_int($size) || !is_bool($d['update_available'] ?? null)) {
@@ -453,7 +473,133 @@ final class LicenseClient
         return $l;
     }
 
+    // ---- sign in instead of a key ------------------------------------------------------
+
+    /**
+     * Start signing in with email instead of a key: show $s->code, send the customer to
+     * $s->url, then $s->check() (on each page view) or $s->wait() (in a script) for the
+     * token. Needs the product_id option, and the product must allow it (Products page,
+     * "Sign in with email"). Keep the token and pass it wherever a key goes; when it
+     * stops working, calls throw SignedOutException (or validate() gives signedOut).
+     */
+    public function startSignIn(): SignIn
+    {
+        if ($this->productId === null || $this->productId === '') {
+            throw new ConfigException('product_id is required to sign in: set it in the options');
+        }
+        $hwid = $this->device();
+        [$status, $d] = $this->post('/api/v1/signin/start', [
+            'product_id' => $this->productId, 'hwid' => substr($hwid, 0, 256),
+            'device_name' => substr((string) (strncmp($hwid, 'site:', 5) === 0 ? substr($hwid, 5) : php_uname('n')), 0, 120),
+            'platform' => substr(PHP_OS_FAMILY . ' ' . php_uname('r'), 0, 60),
+        ]);
+        if ($status !== 200) {
+            throw new SignInException(isset($d['error']) && is_string($d['error']) ? $d['error'] : 'Could not start signing in', $status);
+        }
+        foreach (['code', 'url', 'poll'] as $f) {
+            if (!isset($d[$f]) || !is_string($d[$f])) {
+                throw new ProtocolException('The sign-in answer is missing ' . $f);
+            }
+        }
+        $s = $this->resumeSignIn($d['poll']);
+        $s->code = $d['code'];
+        $s->url = $d['url'];
+        $s->expiresIn = is_int($d['expires_in'] ?? null) ? $d['expires_in'] : 600;
+        $s->interval = max(1, is_int($d['interval'] ?? null) ? $d['interval'] : 5);
+        return $s;
+    }
+
+    /** Pick a sign-in up again in a later request, from the $poll you kept in the session. */
+    public function resumeSignIn(string $poll): SignIn
+    {
+        return new SignIn(function (string $path, array $body): array { return $this->post($path, $body); }, $poll);
+    }
+
+    /** End a sign-in on the server. Forget the token yourself too. */
+    public function signOut(string $token): void
+    {
+        $this->post('/api/v1/signout', ['token' => $token]);
+    }
+
     // ---- inside ---------------------------------------------------------------------------
+
+    /**
+     * A sign-in token ("lst_...") goes in "token", a license key in "key".
+     * @return array<string,string>
+     */
+    private static function keyBody(string $key): array
+    {
+        return strncmp($key, 'lst_', 4) === 0 ? ['token' => $key] : ['key' => $key];
+    }
+
+    /**
+     * @param array<string,mixed> $body
+     * @return array<string,mixed>
+     */
+    private function pinned(array $body): array
+    {
+        if ($this->productId !== null) {
+            $body['product_id'] = $this->productId;
+        }
+        return $body;
+    }
+
+    /** @param array<string,mixed> $d */
+    private static function refusal(array $d, string $fallback): InvalidLicenseException
+    {
+        $msg = isset($d['error']) && is_string($d['error']) ? $d['error'] : $fallback;
+        return ($d['signed_out'] ?? null) === true ? new SignedOutException($msg) : new InvalidLicenseException($msg);
+    }
+
+    /**
+     * The key that must have signed this answer, and the local license server's file if
+     * one sent it. The file is signed by YOUR account key and names the server's key and
+     * what it may hand out: entitlements, end date and seats come from it, never from
+     * the server's answer (sdks/server/FORMAT.md).
+     * @param array<string,mixed> $d
+     * @return array{0:string,1:array<string,mixed>|null}
+     */
+    private function answerKey(array $d): array
+    {
+        if (!isset($d['server_file'])) {
+            return [$this->pk, null];
+        }
+        $text = is_string($d['server_file']) ? $d['server_file'] : '';
+        $f = $this->serverFiles[$text] ?? null;
+        if ($f === null) {
+            $parts = explode('.', $text);
+            if (count($parts) !== 3 || $parts[0] !== 'LSRV1') {
+                throw new SignatureException('The license server sent an unreadable server file');
+            }
+            $url = static function (string $s) { return base64_decode(strtr($s, '-_', '+/'), true); };
+            $sig = $url($parts[2]);
+            if (!is_string($sig) || strlen($sig) !== SODIUM_CRYPTO_SIGN_BYTES || !sodium_crypto_sign_verify_detached($sig, 'licers.server.v1|' . $parts[1], $this->pk)) {
+                throw new SignatureException("The license server's file is not signed by this app's seller");
+            }
+            $j = json_decode((string) $url($parts[1]), true, 32, JSON_BIGINT_AS_STRING);
+            if (!is_array($j) || ($j['v'] ?? null) !== 1 || !is_int($j['seats'] ?? null) || !is_int($j['expires_at'] ?? null) || !is_string($j['server_pub'] ?? null)) {
+                throw new SignatureException("The license server's file is damaged");
+            }
+            $key = base64_decode($j['server_pub'], true);
+            if (!is_string($key) || strlen($key) !== SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES) {
+                throw new SignatureException("The license server's file names an unusable key");
+            }
+            $f = ['product_id' => self::part($j['product_id'] ?? null), 'seats' => $j['seats'], 'expires_at' => $j['expires_at'],
+                'features' => is_array($j['features'] ?? null) ? $j['features'] : [], 'key' => $key];
+            if (count($this->serverFiles) > 16) {
+                $this->serverFiles = [];
+            }
+            $this->serverFiles[$text] = $f;
+        }
+        if ($f['expires_at'] <= time()) {
+            throw new InvalidLicenseException("The license server's license ended on " . gmdate('Y-m-d', $f['expires_at']) . '. Its administrator needs a new server file.');
+        }
+        $claimed = array_key_exists('product_id', $d) ? self::part($d['product_id']) : $f['product_id'];
+        if ($claimed !== $f['product_id']) {
+            throw new SignatureException('The license server answered for another product than its file');
+        }
+        return [$f['key'], $f];
+    }
 
     private function device(): string
     {
@@ -481,7 +627,7 @@ final class LicenseClient
             throw new SignatureException($what . ' response has no usable timestamp');
         }
         $parts[] = $d['issued_at'];
-        if (!self::verify($this->pk, implode('|', array_map([self::class, 'part'], $parts)), $d['signature'])) {
+        if (!self::verify($this->answerKey($d)[0], implode('|', array_map([self::class, 'part'], $parts)), $d['signature'])) {
             throw new SignatureException($what . ' signature verification failed — response may be forged');
         }
         if (($d['nonce'] ?? null) !== $n) {

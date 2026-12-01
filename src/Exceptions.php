@@ -61,3 +61,34 @@ class SeatUnavailableException extends LicenseException
 class ConfigException extends LicenseException
 {
 }
+
+/**
+ * A sign-in token stopped working (signed out, or the license ended). Forget it and
+ * sign in again. An InvalidLicenseException, so existing catch blocks still apply.
+ */
+class SignedOutException extends InvalidLicenseException
+{
+}
+
+/** Signing in could not start or go on (sign-in is off for the product...). */
+class SignInException extends LicenseException
+{
+    /** @var int HTTP status, or 0 */
+    public $status = 0;
+
+    public function __construct(string $message, int $status = 0)
+    {
+        parent::__construct($message);
+        $this->status = $status;
+    }
+}
+
+/** The customer declined the sign-in. */
+class SignInDeniedException extends SignInException
+{
+}
+
+/** The sign-in code ran out before it was approved. */
+class SignInExpiredException extends SignInException
+{
+}

@@ -22,6 +22,8 @@ final class ValidationResult
     public $notice;
     /** @var bool True when this is a stored answer (see validateCached). */
     public $cached = false;
+    /** @var bool True when the key was a sign-in token that stopped working: sign in again. */
+    public $signedOut = false;
     /** @var int Unix time of the signed answer; 0 when not valid. */
     public $issuedAt = 0;
     /** @var array<string,mixed> */
