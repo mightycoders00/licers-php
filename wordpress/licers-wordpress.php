@@ -1,17 +1,20 @@
 <?php
 /**
- * Licers for WordPress plugins, version 1.0.0. License: MIT. https://licers.com/sdk/wordpress
+ * Licers for WordPress plugins, version 1.1.0. License: MIT. https://licers.com/sdk/wordpress
  *
  * One file, no Composer. Copy it into your plugin and register it:
  *
  *   require_once __DIR__ . '/licers-wordpress.php';
- *   $my_plugin_license = Licers_WP_1_0_0::register( array(
+ *   $my_plugin_license = Licers_WP_1_1_0::register( array(
  *       'file'           => __FILE__,                      // your main plugin file
  *       'public_key'     => 'YOUR_PUBLIC_KEY',             // safe to ship
  *       'product_id'     => 'YOUR_PRODUCT_ID',
  *       'download_hosts' => array( 'downloads.example.com' ), // where your update zips are
  *   ) );
  *   if ( $my_plugin_license->is_licensed() ) { ... }
+ *
+ * Updates install only when the file's SHA-256 is the one in your release (add it in
+ * Releases); the zip must be served straight from a download host, without redirects.
  *
  * For automatic updates, add "Update URI: https://example.com/my-plugin" (your own
  * domain) to your plugin's header. Needs WordPress 5.8 and PHP 7.4. Not for plugins
@@ -21,17 +24,17 @@
  */
 defined( 'ABSPATH' ) || exit;
 
-if ( ! class_exists( 'Licers_WP_1_0_0', false ) ) :
+if ( ! class_exists( 'Licers_WP_1_1_0', false ) ) :
 
-	final class Licers_WP_1_0_0 {
-		const VERSION = '1.0.0';
+	final class Licers_WP_1_1_0 {
+		const VERSION = '1.1.0';
 
 		/** A signed yes is good for this long without a new one (a server outage, a blocked cron). */
 		const GRACE = 1209600; // 14 days
 		/** Ask again this often. */
 		const EVERY = 43200; // 12 hours
 
-		private $file, $base, $slug, $pk, $product, $hosts, $api, $name, $version, $update_host, $option, $memo, $hook;
+		private $file, $base, $slug, $pk, $product, $hosts, $api, $name, $version, $update_host, $option, $memo, $hook, $pending_device;
 
 		/** @return self */
 		public static function register( array $c ) {
@@ -46,7 +49,7 @@ if ( ! class_exists( 'Licers_WP_1_0_0', false ) ) :
 			$this->pk      = is_string( $raw ) && strlen( $raw ) === 32 ? $raw : '';
 			$this->product = isset( $c['product_id'] ) ? (string) $c['product_id'] : '';
 			$this->hosts   = isset( $c['download_hosts'] ) ? array_map( 'strtolower', (array) $c['download_hosts'] ) : array();
-			$this->api     = isset( $c['api_url'] ) ? rtrim( (string) $c['api_url'], '/' ) : 'https://licers.com';
+			$this->api     = self::endpoint( isset( $c['api_url'] ) ? (string) $c['api_url'] : '' );
 			$h             = get_file_data( $this->file, array( 'n' => 'Plugin Name', 'v' => 'Version', 'u' => 'Update URI' ) );
 			$this->name    = isset( $c['name'] ) ? (string) $c['name'] : ( $h['n'] ? $h['n'] : $this->slug );
 			$this->version = isset( $c['version'] ) ? (string) $c['version'] : $h['v'];
@@ -56,6 +59,8 @@ if ( ! class_exists( 'Licers_WP_1_0_0', false ) ) :
 			$this->hook    = $this->option . '_check';
 
 			add_action( 'admin_menu', array( $this, 'menu' ) );
+			// Checked when WordPress installs: the file must be the one the seller signed.
+			add_filter( 'upgrader_pre_download', array( $this, 'pre_download' ), 10, 4 );
 			add_action( 'admin_post_' . $this->option, array( $this, 'save' ) );
 			add_filter( 'plugin_action_links_' . $this->base, array( $this, 'link' ) );
 			add_action( $this->hook, array( $this, 'check' ) );
@@ -97,6 +102,24 @@ if ( ! class_exists( 'Licers_WP_1_0_0', false ) ) :
 			return admin_url( 'options-general.php?page=' . $this->option );
 		}
 
+		/** The key goes over the network: https only. Plain http only for this computer (tests). */
+		private static function endpoint( $url ) {
+			$url = rtrim( trim( $url ), '/' );
+			if ( '' === $url ) {
+				return 'https://licers.com';
+			}
+			$p = wp_parse_url( $url );
+			$s = is_array( $p ) && isset( $p['scheme'] ) ? strtolower( $p['scheme'] ) : '';
+			$h = is_array( $p ) && isset( $p['host'] ) ? strtolower( trim( $p['host'], '[]' ) ) : '';
+			if ( 'https' === $s && '' !== $h ) {
+				return $url;
+			}
+			if ( 'http' === $s && in_array( $h, array( 'localhost', '127.0.0.1', '::1' ), true ) ) {
+				return $url;
+			}
+			return 'https://licers.com';
+		}
+
 		/** Forget everything. Call it from uninstall.php. */
 		public static function forget( $plugin_basename ) {
 			$o = 'licers_' . substr( md5( $plugin_basename ), 0, 12 );
@@ -116,16 +139,33 @@ if ( ! class_exists( 'Licers_WP_1_0_0', false ) ) :
 			$this->memo = null;
 			update_option( $this->option, $s, false );
 			delete_transient( $this->option . '_update' );
+			// WordPress keeps its own copy of the update offer: drop ours from it.
+			$t = get_site_transient( 'update_plugins' );
+			if ( is_object( $t ) && isset( $t->response[ $this->base ] ) ) {
+				unset( $t->response[ $this->base ] );
+				set_site_transient( 'update_plugins', $t );
+			}
 		}
 
-		/** One website is one device. */
+		/** One website is one device. A site keeps the id it was activated with. */
 		private function device() {
+			$s = $this->stored();
+			if ( ! empty( $s['device'] ) && is_string( $s['device'] ) ) {
+				return $s['device'];
+			}
+			// Activated with kit 1.0.0: keep that id, so the site keeps its device place.
+			return $this->site_id( empty( $s['key'] ) );
+		}
+
+		/** The id of this site: host, a port other than 80/443 (two sites on one host), path. */
+		private function site_id( $with_port = true ) {
 			$p    = wp_parse_url( home_url() );
 			$host = isset( $p['host'] ) ? strtolower( rtrim( $p['host'], '.' ) ) : 'unknown';
 			if ( 0 === strpos( $host, 'www.' ) && substr_count( $host, '.' ) > 1 ) {
 				$host = substr( $host, 4 );
 			}
-			return substr( 'site:' . $host . rtrim( isset( $p['path'] ) ? $p['path'] : '', '/' ), 0, 200 );
+			$port = $with_port && isset( $p['port'] ) && ! in_array( (int) $p['port'], array( 80, 443 ), true ) ? ':' . (int) $p['port'] : '';
+			return substr( 'site:' . $host . $port . rtrim( isset( $p['path'] ) ? $p['path'] : '', '/' ), 0, 200 );
 		}
 
 		/** The stored answer, its signature checked again: editing the database can't make a license. */
@@ -207,9 +247,9 @@ if ( ! class_exists( 'Licers_WP_1_0_0', false ) ) :
 		}
 
 		/** @return array{ok:bool,network:bool,message:string,answer:?array} */
-		private function ask( $key ) {
+		private function ask( $key, $device = null ) {
 			$n      = bin2hex( random_bytes( 8 ) );
-			$device = $this->device();
+			$device = null === $device ? $this->device() : $device;
 			list( $code, $d ) = $this->post( '/api/v1/validate', array( 'key' => $key, 'hwid' => $device, 'nonce' => $n, 'device_name' => substr( $device, 5, 100 ), 'platform' => 'WordPress ' . get_bloginfo( 'version' ), 'app_version' => substr( (string) $this->version, 0, 40 ) ) );
 			if ( 0 === $code ) {
 				return array( 'ok' => false, 'network' => true, 'message' => __( 'The license server could not be reached. Please try again later.' ), 'answer' => null );
@@ -234,9 +274,11 @@ if ( ! class_exists( 'Licers_WP_1_0_0', false ) ) :
 			if ( '' === $key || strlen( $key ) > 200 ) {
 				return array( 'ok' => false, 'network' => false, 'message' => __( 'Enter a license key.' ), 'answer' => null );
 			}
-			$r = $this->ask( $key );
+			// A new activation uses this site's current id (with the port).
+			$this->pending_device = $this->site_id();
+			$r = $this->ask( $key, $this->pending_device );
 			if ( $r['ok'] ) {
-				$this->store( array( 'key' => $key, 'answer' => $r['answer'], 'checked' => time(), 'message' => '' ) );
+				$this->store( array( 'key' => $key, 'answer' => $r['answer'], 'checked' => time(), 'message' => '', 'rev' => bin2hex( random_bytes( 8 ) ), 'device' => $this->pending_device ) );
 			}
 			return $r;
 		}
@@ -247,7 +289,12 @@ if ( ! class_exists( 'Licers_WP_1_0_0', false ) ) :
 			if ( empty( $s['key'] ) ) {
 				return;
 			}
-			$r            = $this->ask( $s['key'] );
+			$r   = $this->ask( $s['key'] );
+			$now = $this->stored();
+			// The key was removed or replaced while this check waited: its answer is old news.
+			if ( empty( $now['key'] ) || $now['key'] !== $s['key'] || ( isset( $now['rev'] ) ? $now['rev'] : '' ) !== ( isset( $s['rev'] ) ? $s['rev'] : '' ) ) {
+				return;
+			}
 			$s['checked'] = time();
 			if ( $r['ok'] ) {
 				$s['answer'] = $r['answer'];
@@ -276,26 +323,57 @@ if ( ! class_exists( 'Licers_WP_1_0_0', false ) ) :
 		// ---- updates -----------------------------------------------------------------------
 
 		/** The signed answer about the newest release, asked for at most once an hour. */
-		private function release() {
+		private function release( $fresh = false ) {
 			$s = $this->stored();
 			if ( empty( $s['key'] ) ) {
 				return null;
 			}
-			$c = get_transient( $this->option . '_update' );
+			$c = $fresh ? false : get_transient( $this->option . '_update' );
 			if ( is_array( $c ) ) {
 				return isset( $c['version'] ) ? $c : null;
 			}
 			$n = bin2hex( random_bytes( 8 ) );
-			list( $code, $d ) = $this->post( '/api/v1/update', array( 'key' => $s['key'], 'current_version' => (string) $this->version, 'channel' => 'stable', 'nonce' => $n ) );
+			// The site id too, so the seller's device blocklist applies to updates as well.
+			list( $code, $d ) = $this->post( '/api/v1/update', array( 'key' => $s['key'], 'hwid' => $this->device(), 'current_version' => (string) $this->version, 'channel' => 'stable', 'nonce' => $n ) );
 			$out = array();
-			if ( 200 === $code && isset( $d['issued_at'], $d['signature'], $d['nonce'], $d['version'] ) && is_int( $d['issued_at'] ) && $d['nonce'] === $n && $this->part( $d, 'product_id' ) === $this->product ) {
-				$msg = implode( '|', array( 'pylicense.update.v1', $this->product, 'stable', $this->part( $d, 'update_available' ), $this->part( $d, 'version' ), $this->part( $d, 'filename' ), (string) (int) $this->part( $d, 'size' ), $n, (string) $d['issued_at'] ) );
-				if ( $this->signature( $msg, $d['signature'] ) && preg_match( '/^[0-9A-Za-z.+-]{1,40}$/', (string) $d['version'] ) ) {
-					$out = array( 'version' => (string) $d['version'], 'package' => $this->package( isset( $d['download_url'] ) ? $d['download_url'] : '' ), 'notes' => isset( $d['notes'] ) && is_string( $d['notes'] ) ? substr( $d['notes'], 0, 20000 ) : '' );
+			// Version 2 of the signed answer also covers the file's SHA-256; an update
+			// without one is not installed (the seller adds it to the release).
+			if ( 200 === $code && isset( $d['issued_at_v2'], $d['signature_v2'], $d['nonce'], $d['version'] ) && is_int( $d['issued_at_v2'] ) && $d['nonce'] === $n && $this->part( $d, 'product_id' ) === $this->product ) {
+				$sha = $this->part( $d, 'sha256' );
+				$msg = implode( '|', array( 'pylicense.update.v2', $this->product, 'stable', $this->part( $d, 'update_available' ), $this->part( $d, 'version' ), $this->part( $d, 'filename' ), (string) (int) $this->part( $d, 'size' ), $sha, $n, (string) $d['issued_at_v2'] ) );
+				if ( $this->signature( $msg, $d['signature_v2'] ) && preg_match( '/^[0-9A-Za-z.+-]{1,40}$/', (string) $d['version'] ) ) {
+					$ok_sha = (bool) preg_match( '/^[0-9a-f]{64}$/', $sha );
+					$out    = array( 'version' => (string) $d['version'], 'package' => $ok_sha ? $this->package( isset( $d['download_url'] ) ? $d['download_url'] : '' ) : '', 'sha256' => $ok_sha ? $sha : '', 'notes' => isset( $d['notes'] ) && is_string( $d['notes'] ) ? substr( $d['notes'], 0, 20000 ) : '' );
 				}
 			}
 			set_transient( $this->option . '_update', $out, $out ? HOUR_IN_SECONDS : 10 * MINUTE_IN_SECONDS );
 			return $out ? $out : null;
+		}
+
+		/**
+		 * Right before WordPress installs our package: ask Licers again (the key may
+		 * have been revoked since the offer), download it ourselves with no redirects
+		 * from an allowed https host, and hand WordPress the file only if its SHA-256
+		 * is the one the seller signed.
+		 */
+		public function pre_download( $reply, $package, $upgrader = null, $hook_extra = array() ) {
+			$mine = ( isset( $hook_extra['plugin'] ) && $hook_extra['plugin'] === $this->base );
+			$c    = get_transient( $this->option . '_update' );
+			if ( ! $mine && ! ( is_array( $c ) && isset( $c['package'] ) && '' !== $c['package'] && $c['package'] === $package ) ) {
+				return $reply;
+			}
+			$r = $this->release( true );
+			if ( null === $r || '' === $r['package'] || '' === $r['sha256'] || ! version_compare( $r['version'], (string) $this->version, '>' ) ) {
+				return new WP_Error( 'licers_update', __( 'This update can not be installed: the license or the release could not be confirmed. Check the license and try again.' ) );
+			}
+			$package = $r['package'];
+			$tmp     = wp_tempnam( basename( (string) wp_parse_url( $package, PHP_URL_PATH ) ) );
+			$got     = wp_safe_remote_get( $package, array( 'timeout' => 300, 'redirection' => 0, 'stream' => true, 'filename' => $tmp, 'sslverify' => true, 'limit_response_size' => 200 * 1048576 ) );
+			if ( is_wp_error( $got ) || 200 !== (int) wp_remote_retrieve_response_code( $got ) || ! hash_equals( $r['sha256'], (string) hash_file( 'sha256', $tmp ) ) ) {
+				@unlink( $tmp );
+				return new WP_Error( 'licers_update', __( 'The downloaded update is not the file the seller published, so it was not installed.' ) );
+			}
+			return $tmp;
 		}
 
 		/** The link is not covered by the signature, so only https links to your own hosts are used. */
@@ -355,7 +433,7 @@ if ( ! class_exists( 'Licers_WP_1_0_0', false ) ) :
 			} elseif ( 'check' === $do ) {
 				$this->check();
 			} elseif ( 'remove' === $do ) {
-				$this->store( array() );
+				$this->store( array( 'rev' => bin2hex( random_bytes( 8 ) ) ) );
 			}
 			if ( '' !== $msg ) {
 				set_transient( $this->option . '_msg_' . get_current_user_id(), $msg, MINUTE_IN_SECONDS );

@@ -10,7 +10,7 @@ namespace Licers;
  */
 final class LicenseClient
 {
-    public const VERSION = '1.2.1';
+    public const VERSION = '1.2.2';
     public const DEFAULT_API = 'https://licers.com';
     private const MAX_ANSWER = 1048576;
 
