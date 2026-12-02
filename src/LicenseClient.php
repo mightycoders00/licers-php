@@ -10,7 +10,7 @@ namespace Licers;
  */
 final class LicenseClient
 {
-    public const VERSION = '1.2.0';
+    public const VERSION = '1.2.1';
     public const DEFAULT_API = 'https://licers.com';
     private const MAX_ANSWER = 1048576;
 
@@ -457,7 +457,14 @@ final class LicenseClient
         $pk = self::publicKey($publicKey);
         $token = $tokenOrPath;
         if (strlen($token) < 4096 && strpos($token, "\n") === false && strpos($token, "\0") === false && @is_file($token)) {
-            $token = (string) @file_get_contents($token);
+            // A license file is a few hundred bytes: a huge one is refused before it is read.
+            if ((int) @filesize($token) > 65536) {
+                throw new SignatureException('License file is too large (64 KB at most)');
+            }
+            $token = (string) @file_get_contents($token, false, null, 0, 65537);
+        }
+        if (strlen($token) > 65536) {
+            throw new SignatureException('License file is too large (64 KB at most)');
         }
         $parts = explode('.', trim($token));
         if (count($parts) !== 2 || $parts[0] === '' || !self::verify($pk, $parts[0], $parts[1])) {
