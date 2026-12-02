@@ -24,6 +24,8 @@ final class FloatingSession
     private $interval;
     /** @var string|null */
     private $lost;
+    /** @var float|null from a license server: when its signed file ends (on clock()) */
+    private $notAfter;
     /** @var int */
     public $seatsUsed;
     /** @var int */
@@ -36,6 +38,9 @@ final class FloatingSession
         $this->seatsUsed = $lease->seatsUsed;
         $this->seatsMax = $lease->seatsMax;
         $this->interval = max(15, $lease->interval);
+        if ($lease->notAfter !== null && ($t = strtotime($lease->notAfter)) !== false) {
+            $this->notAfter = self::clock() + ($t - time());
+        }
         $this->extend($lease->expiresAt);
     }
 
@@ -87,6 +92,11 @@ final class FloatingSession
         $left = $t === false ? 2 * $this->interval : max(0, min($t - time(), 86400));
         $this->deadline = self::clock() + max($left, $this->interval) + self::GRACE;
         $this->next = self::clock() + $this->interval;
+        // Nothing, not even the grace for a lost connection, runs past the server file.
+        if ($this->notAfter !== null) {
+            $this->deadline = min($this->deadline, $this->notAfter);
+            $this->next = min($this->next, $this->notAfter);
+        }
     }
 
     private static function clock(): float

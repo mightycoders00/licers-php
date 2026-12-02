@@ -185,10 +185,13 @@ sign-in has ended. Checking can end with `SignInDeniedException` or
 ## License server (no internet)
 
 For networks without internet, the customer runs the free Licers License Server
-(https://licers.com/docs#license-server). Point the client at it with `'api_url' => 'http://licensing-pc:8090'`
-and `'product_id'`, then `validate('')` (the key can be empty). The
+(https://licers.com/docs#license-server). Point the client at it with `'api_url' => 'http://licensing-pc:8090'`,
+`'product_id'` and `'local_server' => true`, then `validate('')` (the key can be empty). The
 SDK checks the server's file with your public key; entitlements, end date and
-seat limit come from that file.
+seat limit come from that file, and no seat lasts beyond the file. License-server
+mode must be on: only then are the server's answers trusted, and only for
+validating and seats. Usage credits, remote variables and update checks always
+come from Licers itself.
 
 ## Usage credits
 

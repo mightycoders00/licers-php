@@ -13,6 +13,11 @@ class NetworkException extends LicenseException
 {
 }
 
+/** The server asked to slow down (HTTP 429). Temporary: not a verdict on the key. */
+class RateLimitedException extends NetworkException
+{
+}
+
 /** The server answered 5xx: an outage, not a verdict on the key. */
 class ServerException extends NetworkException
 {

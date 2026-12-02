@@ -10,7 +10,7 @@ namespace Licers;
  */
 final class LicenseClient
 {
-    public const VERSION = '1.1.0';
+    public const VERSION = '1.2.0';
     public const DEFAULT_API = 'https://licers.com';
     private const MAX_ANSWER = 1048576;
 
@@ -34,18 +34,23 @@ final class LicenseClient
     private static $noticed = [];
     /** @var array<string,array<string,mixed>> server files already checked */
     private $serverFiles = [];
+    /** @var bool api_url is a customer's own Licers License Server */
+    private $localServer = false;
 
     /**
-     * @param array{product_id?:string,app_version?:string,hwid?:string,api_url?:string,timeout?:float|int,transport?:callable,on_notice?:callable} $options
+     * @param array{product_id?:string,app_version?:string,hwid?:string,api_url?:string,timeout?:float|int,transport?:callable,on_notice?:callable,local_server?:bool} $options
      *   product_id  the product this build is licensed for (recommended: one keypair signs for your whole account)
      *   app_version your app's version, shown in Analytics
      *   hwid        what counts as the device: Device::id() by default, Device::site($url) for a website
      *   transport   function (string $url, string $json, array $headers, float $timeout): array{0:int,1:string}; throws NetworkException
+     *   local_server true when api_url is a customer's own Licers License Server. Only then is an answer
+     *               signed by a license server's key accepted, and only for validate, lease and heartbeat:
+     *               usage credits, remote variables and update checks always need your account's signature
      */
     public function __construct(string $publicKey, array $options = [])
     {
         foreach (array_keys($options) as $k) {
-            if (!in_array($k, ['product_id', 'app_version', 'hwid', 'api_url', 'timeout', 'transport', 'on_notice'], true)) {
+            if (!in_array($k, ['product_id', 'app_version', 'hwid', 'api_url', 'timeout', 'transport', 'on_notice', 'local_server'], true)) {
                 throw new ConfigException('Unknown option: ' . $k);
             }
         }
@@ -57,6 +62,7 @@ final class LicenseClient
         $this->hwid = isset($options['hwid']) ? substr((string) $options['hwid'], 0, 200) : null;
         $this->transport = $options['transport'] ?? null;
         $this->onNotice = $options['on_notice'] ?? null;
+        $this->localServer = ($options['local_server'] ?? false) === true;
         if ($this->timeout <= 0) {
             throw new ConfigException('timeout must be more than 0');
         }
@@ -127,6 +133,11 @@ final class LicenseClient
             $body['app_version'] = $this->appVersion;
         }
         [$status, $d] = $this->post('/api/v1/validate', $body);
+        // Throttled is "try again later", like an outage: validateCached keeps the
+        // last signed yes (within its grace) instead of turning it into a refusal.
+        if ($status === 429) {
+            throw new RateLimitedException('The license server asked to slow down (HTTP 429). Try again in a minute.');
+        }
         $r = new ValidationResult();
         $r->raw = $d;
         if ($status !== 200 || ($d['valid'] ?? null) !== true) {
@@ -333,7 +344,7 @@ final class LicenseClient
             throw self::refusal($d, 'Could not take a seat');
         }
         $seats = is_array($d['seats'] ?? null) ? $d['seats'] : [];
-        $this->signed($d, ['pylicense.lease.v1', $d['product_id'] ?? null, $hwid, $d['lease_id'] ?? null, $d['expires_at'] ?? null, $n, $seats['used'] ?? null, $seats['max'] ?? null], $n, 'Lease');
+        $this->signed($d, ['pylicense.lease.v1', $d['product_id'] ?? null, $hwid, $d['lease_id'] ?? null, $d['expires_at'] ?? null, $n, $seats['used'] ?? null, $seats['max'] ?? null], $n, 'Lease', true);
         $file = $this->answerKey($d)[1];
         if ($file !== null && (!is_int($seats['max'] ?? null) || $seats['max'] > $file['seats'])) {
             throw new SignatureException('The license server claims more seats than its file allows');
@@ -346,6 +357,7 @@ final class LicenseClient
         $l->interval = max(1, is_int($d['interval'] ?? null) ? $d['interval'] : 60);
         $l->seatsUsed = (int) ($seats['used'] ?? 0);
         $l->seatsMax = (int) ($seats['max'] ?? 0);
+        $l->notAfter = $file !== null ? gmdate('Y-m-d\TH:i:s.000\Z', $file['expires_at']) : null;
         return $l;
     }
 
@@ -369,11 +381,20 @@ final class LicenseClient
             return ['lost', null];
         }
         try {
-            $this->signed($d, ['pylicense.heartbeat.v1', $leaseId, $d['expires_at'] ?? null, $n], $n, 'Heartbeat');
+            $this->signed($d, ['pylicense.heartbeat.v1', $leaseId, $d['expires_at'] ?? null, $n], $n, 'Heartbeat', true);
+            $file = $this->answerKey($d)[1];
         } catch (LicenseException $e) {
             return ['lost', null];
         }
-        return ['held', self::part($d['expires_at'])];
+        $end = self::part($d['expires_at']);
+        // From a license server: never past the end of its signed file.
+        if ($file !== null) {
+            $fileEnd = gmdate('Y-m-d\TH:i:s.000\Z', $file['expires_at']);
+            if ($end === '' || strcmp($end, $fileEnd) > 0) {
+                $end = $fileEnd;
+            }
+        }
+        return ['held', $end];
     }
 
     /** Free a seat. Errors are ignored: the seat ends by itself. */
@@ -559,10 +580,18 @@ final class LicenseClient
      * @param array<string,mixed> $d
      * @return array{0:string,1:array<string,mixed>|null}
      */
-    private function answerKey(array $d): array
+    private function answerKey(array $d, bool $fromServer = true): array
     {
         if (!isset($d['server_file'])) {
             return [$this->pk, null];
+        }
+        // A license server's key counts only with local_server, and only for what a
+        // license server does: validate, lease and heartbeat.
+        if (!$this->localServer) {
+            throw new SignatureException("This answer came from a license server, but this client is not set up for one (local_server => true)");
+        }
+        if (!$fromServer) {
+            throw new SignatureException('A license server cannot answer this: usage credits, remote variables and updates come from Licers itself');
         }
         $text = is_string($d['server_file']) ? $d['server_file'] : '';
         $f = $this->serverFiles[$text] ?? null;
@@ -618,7 +647,7 @@ final class LicenseClient
      * @param array<string,mixed> $d
      * @param array<int,mixed> $parts
      */
-    private function signed(array $d, array $parts, string $n, string $what): void
+    private function signed(array $d, array $parts, string $n, string $what, bool $fromServer = false): void
     {
         if (!isset($d['signature']) || !is_string($d['signature'])) {
             throw new SignatureException($what . ' response was not signed — refusing to trust it');
@@ -627,7 +656,7 @@ final class LicenseClient
             throw new SignatureException($what . ' response has no usable timestamp');
         }
         $parts[] = $d['issued_at'];
-        if (!self::verify($this->answerKey($d)[0], implode('|', array_map([self::class, 'part'], $parts)), $d['signature'])) {
+        if (!self::verify($this->answerKey($d, $fromServer)[0], implode('|', array_map([self::class, 'part'], $parts)), $d['signature'])) {
             throw new SignatureException($what . ' signature verification failed — response may be forged');
         }
         if (($d['nonce'] ?? null) !== $n) {

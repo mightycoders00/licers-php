@@ -82,6 +82,8 @@ final class Lease
     public $seatsUsed;
     /** @var int */
     public $seatsMax;
+    /** @var string|null From a license server: when its server file ends. No seat lasts beyond it. */
+    public $notAfter;
 }
 
 /** Answer of LicenseClient::checkUpdate(). */
