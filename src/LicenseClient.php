@@ -10,7 +10,7 @@ namespace Licers;
  */
 final class LicenseClient
 {
-    public const VERSION = '1.2.2';
+    public const VERSION = '1.3.0';
     public const DEFAULT_API = 'https://licers.com';
     private const MAX_ANSWER = 1048576;
 
@@ -263,14 +263,19 @@ final class LicenseClient
      * Spend credits. The device must be activated first (validate). All or nothing. Not
      * retried: a network failure may come after the server took the credits.
      */
-    public function recordUsage(string $key, int $amount = 1): Usage
+    public function recordUsage(string $key, int $amount = 1, ?string $opId = null): Usage
     {
         if ($amount < 0) {
             throw new ConfigException('amount must not be negative');
         }
+        // $opId: one id per operation (8-64 letters, digits or . _ : -), the same on a
+        // retry after a network error: the server charges it once.
+        if ($opId !== null && !preg_match('/^[A-Za-z0-9._:-]{8,64}$/', $opId)) {
+            throw new ConfigException('opId must be 8-64 letters, digits or . _ : -');
+        }
         $hwid = $this->device();
         $n = self::nonce();
-        [$status, $d] = $this->post('/api/v1/usage', self::keyBody($key) + ['hwid' => $hwid, 'amount' => $amount, 'nonce' => $n]);
+        [$status, $d] = $this->post('/api/v1/usage', self::keyBody($key) + ['hwid' => $hwid, 'amount' => $amount, 'nonce' => $n] + ($opId !== null ? ['op_id' => $opId] : []));
         if ($status !== 200) {
             $msg = isset($d['error']) && is_string($d['error']) ? $d['error'] : 'Usage could not be recorded';
             if (($d['code'] ?? null) === 'usage_exceeded') {
@@ -335,7 +340,7 @@ final class LicenseClient
     {
         $hwid = $this->device();
         $n = self::nonce();
-        [$status, $d] = $this->post('/api/v1/lease', $this->pinned(self::keyBody($key) + ['hwid' => $hwid, 'nonce' => $n]));
+        [$status, $d] = $this->post('/api/v1/lease', $this->pinned(self::keyBody($key) + ['hwid' => $hwid, 'nonce' => $n, 'platform' => substr(PHP_OS_FAMILY . ' ' . php_uname('r'), 0, 60)]));
         $error = isset($d['error']) && is_string($d['error']) ? $d['error'] : null;
         if ($status === 409) {
             throw new SeatUnavailableException($error ?: 'All concurrent sessions are in use');
@@ -417,12 +422,14 @@ final class LicenseClient
 
     /**
      * Is there another release? The answer, also "no", is signed, so a fake server can't
-     * hide one. downloadUrl and notes are NOT signed: check the host, and verify the file.
+     * hide one, and so is the file's SHA-256. downloadUrl and notes are NOT signed: check a
+     * download with verifyDownload() before running it.
      */
     public function checkUpdate(string $key, string $currentVersion, string $channel = 'stable'): UpdateInfo
     {
         $n = self::nonce();
-        [$status, $d] = $this->post('/api/v1/update', self::keyBody($key) + ['current_version' => $currentVersion, 'channel' => $channel, 'nonce' => $n]);
+        // The device id too: the seller's device blocklist applies to updates.
+        [$status, $d] = $this->post('/api/v1/update', self::keyBody($key) + ['current_version' => $currentVersion, 'channel' => $channel, 'nonce' => $n, 'hwid' => $this->device()]);
         if ($status !== 200) {
             throw self::refusal($d, 'Update check failed');
         }
@@ -432,7 +439,20 @@ final class LicenseClient
         }
         $this->signed($d, ['pylicense.update.v1', $d['product_id'] ?? null, $channel, $d['update_available'], $d['version'] ?? null, $d['filename'] ?? null, $size, $n], $n, 'Update check');
         $this->checkProduct($d['product_id'] ?? null);
+        // Version 2 of the signature also covers the file's SHA-256.
+        $sha = null;
+        // Every Licers answer carries it: without it the file can't be checked.
+        if (!isset($d['signature_v2']) || !is_string($d['signature_v2'])) {
+            throw new SignatureException('The update answer has no file signature (signature_v2); it is not trusted');
+        }
+        {
+            $sum = isset($d['sha256']) && is_string($d['sha256']) ? $d['sha256'] : '';
+            $v2 = ['signature' => $d['signature_v2'], 'issued_at' => $d['issued_at_v2'] ?? null] + $d;
+            $this->signed($v2, ['pylicense.update.v2', $d['product_id'] ?? null, $channel, $d['update_available'], $d['version'] ?? null, $d['filename'] ?? null, $size, $sum, $n], $n, 'Update check');
+            $sha = preg_match('/^[0-9a-f]{64}$/', $sum) ? $sum : null;
+        }
         $u = new UpdateInfo();
+        $u->sha256 = $sha;
         $u->updateAvailable = $d['update_available'];
         $u->version = isset($d['version']) ? self::part($d['version']) : null;
         $u->channel = $channel;
@@ -442,6 +462,21 @@ final class LicenseClient
         $u->downloadUrl = isset($d['download_url']) && is_string($d['download_url']) ? $d['download_url'] : null;
         $u->notes = isset($d['notes']) && is_string($d['notes']) ? $d['notes'] : null;
         return $u;
+    }
+
+    /**
+     * Throws SignatureException unless the file at $path is exactly the release the seller
+     * published: its SHA-256 must match the signed one. A release without one is refused.
+     */
+    public static function verifyDownload(UpdateInfo $update, string $path): void
+    {
+        if ($update->sha256 === null || $update->sha256 === '') {
+            throw new SignatureException("This release has no signed SHA-256, so the download can't be checked");
+        }
+        $got = @hash_file('sha256', $path);
+        if (!is_string($got) || !hash_equals($update->sha256, $got)) {
+            throw new SignatureException('The downloaded file is not the release the seller published');
+        }
     }
 
     // ---- offline files ------------------------------------------------------------------
@@ -680,6 +715,11 @@ final class LicenseClient
         $json = json_encode($body, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
         $headers = ['Content-Type: application/json', 'Accept: application/json', 'User-Agent: licers-php/' . self::VERSION];
         [$status, $text] = ($this->transport ?? [self::class, 'send'])($this->apiUrl . $path, (string) $json, $headers, $this->timeout);
+        // Throttled is not refused, on every call (usage, variables, updates too):
+        // a busy server must not tell a paying customer the key is invalid.
+        if ($status === 429) {
+            throw new RateLimitedException('The license server asked to slow down (HTTP 429). Try again in a minute.');
+        }
         if ($status >= 500) {
             throw new ServerException('The license server had an error (HTTP ' . $status . ')');
         }
@@ -715,6 +755,9 @@ final class LicenseClient
             $ok = curl_exec($c);
             $error = curl_error($c);
             $status = (int) curl_getinfo($c, CURLINFO_RESPONSE_CODE);
+            if (strlen($text) > self::MAX_ANSWER) {
+                throw new ProtocolException("The license server's answer is too large");
+            }
             if ($ok === false || $status === 0) {
                 throw new NetworkException('Could not reach the license server: ' . ($error ?: 'no answer'));
             }
@@ -725,7 +768,11 @@ final class LicenseClient
         if ($h === false) {
             throw new NetworkException('Could not reach the license server');
         }
-        $text = stream_get_contents($h, self::MAX_ANSWER);
+        $text = stream_get_contents($h, self::MAX_ANSWER + 1);
+        if (is_string($text) && strlen($text) > self::MAX_ANSWER) {
+            fclose($h);
+            throw new ProtocolException("The license server's answer is too large");
+        }
         $meta = stream_get_meta_data($h);
         fclose($h);
         $first = isset($meta['wrapper_data'][0]) ? (string) $meta['wrapper_data'][0] : '';

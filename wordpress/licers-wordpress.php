@@ -1,11 +1,11 @@
 <?php
 /**
- * Licers for WordPress plugins, version 1.1.0. License: MIT. https://licers.com/sdk/wordpress
+ * Licers for WordPress plugins, version 1.2.0. License: MIT. https://licers.com/sdk/wordpress
  *
  * One file, no Composer. Copy it into your plugin and register it:
  *
  *   require_once __DIR__ . '/licers-wordpress.php';
- *   $my_plugin_license = Licers_WP_1_1_0::register( array(
+ *   $my_plugin_license = Licers_WP_1_2_0::register( array(
  *       'file'           => __FILE__,                      // your main plugin file
  *       'public_key'     => 'YOUR_PUBLIC_KEY',             // safe to ship
  *       'product_id'     => 'YOUR_PRODUCT_ID',
@@ -13,8 +13,10 @@
  *   ) );
  *   if ( $my_plugin_license->is_licensed() ) { ... }
  *
- * Updates install only when the file's SHA-256 is the one in your release (add it in
- * Releases); the zip must be served straight from a download host, without redirects.
+ * Updates install only when the file's SHA-256 is the one in your release. A ZIP you
+ * upload in Licers (Releases) needs no download_hosts: it comes from Licers through a
+ * short signed storage link. A link you host yourself must be served straight from one
+ * of your download_hosts, without redirects.
  *
  * For automatic updates, add "Update URI: https://example.com/my-plugin" (your own
  * domain) to your plugin's header. Needs WordPress 5.8 and PHP 7.4. Not for plugins
@@ -24,10 +26,10 @@
  */
 defined( 'ABSPATH' ) || exit;
 
-if ( ! class_exists( 'Licers_WP_1_1_0', false ) ) :
+if ( ! class_exists( 'Licers_WP_1_2_0', false ) ) :
 
-	final class Licers_WP_1_1_0 {
-		const VERSION = '1.1.0';
+	final class Licers_WP_1_2_0 {
+		const VERSION = '1.2.0';
 
 		/** A signed yes is good for this long without a new one (a server outage, a blocked cron). */
 		const GRACE = 1209600; // 14 days
@@ -368,7 +370,15 @@ if ( ! class_exists( 'Licers_WP_1_1_0', false ) ) :
 			}
 			$package = $r['package'];
 			$tmp     = wp_tempnam( basename( (string) wp_parse_url( $package, PHP_URL_PATH ) ) );
-			$got     = wp_safe_remote_get( $package, array( 'timeout' => 300, 'redirection' => 0, 'stream' => true, 'filename' => $tmp, 'sslverify' => true, 'limit_response_size' => 200 * 1048576 ) );
+			$opts    = array( 'timeout' => 300, 'redirection' => 0, 'stream' => true, 'filename' => $tmp, 'sslverify' => true, 'limit_response_size' => 200 * 1048576 );
+			$got     = wp_safe_remote_get( $package, $opts );
+			// A ZIP uploaded in Licers: Licers answers with one redirect to a short
+			// signed link on Cloudflare's storage. Exactly one, from Licers' own
+			// download address, to that storage only; the SHA-256 below still decides.
+			if ( ! is_wp_error( $got ) && $this->from_licers( $package ) && in_array( (int) wp_remote_retrieve_response_code( $got ), array( 302, 303, 307 ), true ) ) {
+				$to  = (string) wp_remote_retrieve_header( $got, 'location' );
+				$got = $this->storage_link( $to ) ? wp_safe_remote_get( $to, $opts ) : new WP_Error( 'licers_update', 'redirect' );
+			}
 			if ( is_wp_error( $got ) || 200 !== (int) wp_remote_retrieve_response_code( $got ) || ! hash_equals( $r['sha256'], (string) hash_file( 'sha256', $tmp ) ) ) {
 				@unlink( $tmp );
 				return new WP_Error( 'licers_update', __( 'The downloaded update is not the file the seller published, so it was not installed.' ) );
@@ -376,11 +386,27 @@ if ( ! class_exists( 'Licers_WP_1_1_0', false ) ) :
 			return $tmp;
 		}
 
-		/** The link is not covered by the signature, so only https links to your own hosts are used. */
+		/** The link is not covered by the signature, so only https links to your own hosts (or a Licers upload) are used. */
 		private function package( $url ) {
 			$p = is_string( $url ) ? wp_parse_url( $url ) : false;
 			return is_array( $p ) && isset( $p['scheme'], $p['host'] ) && 'https' === strtolower( $p['scheme'] ) && ! isset( $p['user'] ) && ! isset( $p['pass'] ) && ( ! isset( $p['port'] ) || 443 === $p['port'] )
-				&& in_array( strtolower( $p['host'] ), $this->hosts, true ) && esc_url_raw( $url ) === $url ? $url : '';
+				&& ( in_array( strtolower( $p['host'] ), $this->hosts, true ) || $this->from_licers( $url ) ) && esc_url_raw( $url ) === $url ? $url : '';
+		}
+
+		/** Licers' own download address for an uploaded release (same host as the API). */
+		private function from_licers( $url ) {
+			$p = is_string( $url ) ? wp_parse_url( $url ) : false;
+			$a = wp_parse_url( $this->api );
+			return is_array( $p ) && is_array( $a ) && isset( $p['scheme'], $p['host'], $p['path'], $a['host'] ) && 'https' === strtolower( $p['scheme'] )
+				&& strtolower( $p['host'] ) === strtolower( $a['host'] ) && ! isset( $p['user'] ) && ! isset( $p['pass'] ) && ( ! isset( $p['port'] ) || 443 === $p['port'] )
+				&& 1 === preg_match( '#^/api/v1/download/[A-Za-z0-9-]+$#', $p['path'] );
+		}
+
+		/** A signed link on Cloudflare R2 storage (where Licers keeps uploaded releases). */
+		private function storage_link( $url ) {
+			$p = is_string( $url ) ? wp_parse_url( $url ) : false;
+			return is_array( $p ) && isset( $p['scheme'], $p['host'] ) && 'https' === strtolower( $p['scheme'] ) && ! isset( $p['user'] ) && ! isset( $p['pass'] ) && ( ! isset( $p['port'] ) || 443 === $p['port'] )
+				&& 1 === preg_match( '/^[a-f0-9]{32}\.r2\.cloudflarestorage\.com$/', strtolower( $p['host'] ) );
 		}
 
 		public function update( $update, $data, $file ) {

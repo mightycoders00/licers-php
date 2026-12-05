@@ -55,24 +55,62 @@ final class Device
         }
     }
 
-    private static function run(string $command): string
+    /**
+     * Runs a system tool by its full path (never whatever is first on PATH),
+     * without a shell, and gives it 5 seconds: a hung tool must not hang the
+     * app. Returns '' when it can't run (proc_open is off on many shared hosts).
+     * @param string[] $command
+     */
+    private static function run(array $command): string
     {
-        // Switched off on many shared hosts.
         $off = array_map('trim', explode(',', (string) ini_get('disable_functions')));
-        if (!function_exists('shell_exec') || in_array('shell_exec', $off, true)) {
+        if (!function_exists('proc_open') || in_array('proc_open', $off, true) || !is_file($command[0])) {
             return '';
         }
-        $out = @shell_exec($command);
-        return is_string($out) ? $out : '';
+        $null = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
+        $p = @proc_open($command, [0 => ['file', $null, 'r'], 1 => ['pipe', 'w'], 2 => ['file', $null, 'w']], $pipes, null, null, ['bypass_shell' => true]);
+        if (!is_resource($p)) {
+            return '';
+        }
+        stream_set_blocking($pipes[1], false);
+        $out = '';
+        $end = microtime(true) + 5;
+        while (microtime(true) < $end) {
+            $chunk = fread($pipes[1], 65536);
+            if (is_string($chunk) && $chunk !== '') {
+                $out .= $chunk;
+                if (strlen($out) > 1048576) {
+                    break;
+                }
+                continue;
+            }
+            if (feof($pipes[1]) || !proc_get_status($p)['running']) {
+                $out .= (string) stream_get_contents($pipes[1]);
+                break;
+            }
+            usleep(20000);
+        }
+        fclose($pipes[1]);
+        if (proc_get_status($p)['running']) {
+            proc_terminate($p);
+        }
+        proc_close($p);
+        return $out;
+    }
+
+    private static function systemRoot(): string
+    {
+        $r = (string) getenv('SystemRoot');
+        return preg_match('/^[A-Za-z]:\\\\/', $r) ? rtrim($r, '/\\') : 'C:\\Windows';
     }
 
     private static function machineId(): ?string
     {
         if (PHP_OS_FAMILY === 'Windows') {
-            return preg_match('/MachineGuid\s+REG_SZ\s+([0-9a-fA-F-]{36})/', self::run('reg query HKLM\SOFTWARE\Microsoft\Cryptography /v MachineGuid /reg:64 2>NUL'), $m) ? $m[1] : null;
+            return preg_match('/MachineGuid\s+REG_SZ\s+([0-9a-fA-F-]{36})/', self::run([self::systemRoot() . '\\System32\\reg.exe', 'query', 'HKLM\\SOFTWARE\\Microsoft\\Cryptography', '/v', 'MachineGuid', '/reg:64']), $m) ? $m[1] : null;
         }
         if (PHP_OS_FAMILY === 'Darwin') {
-            return preg_match('/"IOPlatformUUID"\s*=\s*"([^"]+)"/', self::run('ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null'), $m) ? $m[1] : null;
+            return preg_match('/"IOPlatformUUID"\s*=\s*"([^"]+)"/', self::run(['/usr/sbin/ioreg', '-rd1', '-c', 'IOPlatformExpertDevice']), $m) ? $m[1] : null;
         }
         foreach (['/etc/machine-id', '/var/lib/dbus/machine-id'] as $f) {
             $id = @file_get_contents($f);   // false under open_basedir

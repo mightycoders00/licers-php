@@ -101,6 +101,8 @@ final class UpdateInfo
     public $filename;
     /** @var int */
     public $size;
+    /** @var string|null The file's SHA-256 (hex), signed; null when the seller gave none. Check a download with LicenseClient::verifyDownload(). */
+    public $sha256;
     /** @var string|null NOT covered by the signature: check it is https on a host you expect. */
     public $downloadUrl;
     /** @var string|null NOT covered by the signature. */
