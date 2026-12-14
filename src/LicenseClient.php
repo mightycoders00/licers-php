@@ -10,7 +10,7 @@ namespace Licers;
  */
 final class LicenseClient
 {
-    public const VERSION = '1.3.0';
+    public const VERSION = '1.4.0';
     public const DEFAULT_API = 'https://licers.com';
     private const MAX_ANSWER = 1048576;
 
@@ -59,7 +59,7 @@ final class LicenseClient
         $this->timeout = (float) ($options['timeout'] ?? 5);
         $this->productId = isset($options['product_id']) ? (string) $options['product_id'] : null;
         $this->appVersion = isset($options['app_version']) ? substr((string) $options['app_version'], 0, 40) : null;
-        $this->hwid = isset($options['hwid']) ? substr((string) $options['hwid'], 0, 200) : null;
+        $this->hwid = isset($options['hwid']) ? substr((string) $options['hwid'], 0, 256) : null;
         $this->transport = $options['transport'] ?? null;
         $this->onNotice = $options['on_notice'] ?? null;
         $this->localServer = ($options['local_server'] ?? false) === true;
@@ -275,7 +275,7 @@ final class LicenseClient
         }
         $hwid = $this->device();
         $n = self::nonce();
-        [$status, $d] = $this->post('/api/v1/usage', self::keyBody($key) + ['hwid' => $hwid, 'amount' => $amount, 'nonce' => $n] + ($opId !== null ? ['op_id' => $opId] : []));
+        [$status, $d] = $this->post('/api/v1/usage', $this->pinned(self::keyBody($key)) + ['hwid' => $hwid, 'amount' => $amount, 'nonce' => $n] + ($opId !== null ? ['op_id' => $opId] : []));
         if ($status !== 200) {
             $msg = isset($d['error']) && is_string($d['error']) ? $d['error'] : 'Usage could not be recorded';
             if (($d['code'] ?? null) === 'usage_exceeded') {
@@ -292,7 +292,8 @@ final class LicenseClient
         }
         $this->signed($d, ['pylicense.usage.v1', $d['product_id'] ?? null, $hwid, $amount, $d['used'], $limit, $n], $n, 'Usage');
         $this->checkProduct($d['product_id'] ?? null);
-        return self::usage($d['used'], $limit, $d, $amount);
+        // A retry with the same op_id was charged by the earlier call: nothing spent now.
+        return self::usage($d['used'], $limit, $d, ($d['duplicate'] ?? false) === true ? 0 : $amount);
     }
 
     /** Read the balance without spending. */
@@ -312,7 +313,7 @@ final class LicenseClient
     {
         $hwid = $this->device();
         $n = self::nonce();
-        $body = self::keyBody($key) + ['hwid' => $hwid, 'nonce' => $n];
+        $body = $this->pinned(self::keyBody($key)) + ['hwid' => $hwid, 'nonce' => $n];
         if ($names !== null) {
             $body['names'] = array_values(array_map('strval', $names));
         }
@@ -331,6 +332,28 @@ final class LicenseClient
     {
         $all = $this->getVariables($key, [$name]);
         return array_key_exists($name, $all) ? $all[$name] : $default;
+    }
+
+    /**
+     * "Deactivate this computer": frees this device's place on the key, so the customer
+     * can use the key on another computer. Returns how many more the key may deactivate
+     * in the seller's 30-day allowance (shared with the customer portal). Throws
+     * InvalidLicenseException when refused, with $reason "invalid_key", "not_activated"
+     * (this computer is not on the key), "deactivation_off" or "deactivation_limit" (the
+     * seller's rules; the message says whom to contact); NetworkException (also
+     * RateLimitedException) when the server could not be reached: the computer may still
+     * be activated. Forget the key on this device after a success.
+     */
+    public function deactivate(string $key): int
+    {
+        [$status, $d] = $this->post('/api/v1/deactivate', $this->pinned(self::keyBody($key) + ['hwid' => substr($this->device(), 0, 256)]));
+        if ($status !== 200 || ($d['deactivated'] ?? null) !== true) {
+            $e = self::refusal($d, 'The computer could not be deactivated');
+            $e->reason = isset($d['code']) && is_string($d['code']) ? $d['code'] : null;
+            throw $e;
+        }
+        $left = $d['removals_left'] ?? 0;
+        return is_int($left) && $left > 0 ? $left : 0;
     }
 
     // ---- floating seats -------------------------------------------------------------
@@ -429,7 +452,7 @@ final class LicenseClient
     {
         $n = self::nonce();
         // The device id too: the seller's device blocklist applies to updates.
-        [$status, $d] = $this->post('/api/v1/update', self::keyBody($key) + ['current_version' => $currentVersion, 'channel' => $channel, 'nonce' => $n, 'hwid' => $this->device()]);
+        [$status, $d] = $this->post('/api/v1/update', $this->pinned(self::keyBody($key)) + ['current_version' => $currentVersion, 'channel' => $channel, 'nonce' => $n, 'hwid' => $this->device()]);
         if ($status !== 200) {
             throw self::refusal($d, 'Update check failed');
         }
@@ -481,15 +504,28 @@ final class LicenseClient
 
     // ---- offline files ------------------------------------------------------------------
 
+    /** Where customers answer request codes and return files. */
+    public const DEFAULT_ACTIVATE_URL = 'https://licers.com/activate';
+    /** How far (seconds) the clock may go back from the latest time seen before offline files are refused. */
+    public const CLOCK_ALLOWANCE = 86400;
+    // A file "made in the future" by more than this means the clock is behind.
+    private const ISSUE_SKEW = 600;
+
     /**
      * Verify a signed .lic file (a path, or its text) with no network: signature, product,
      * expiry, device and operating system. The expiry uses the local clock, which the
-     * customer controls, so keep offline files short-lived.
-     * @param array{product_id?:string,hwid?:string} $options
+     * customer controls; the SDK remembers the latest time it has seen and refuses a clock
+     * set back more than a day (clock_guard => false turns that off). Keep offline files
+     * short-lived.
+     * @param array{product_id?:string,hwid?:string,clock_guard?:bool,state_dir?:string} $options
      */
     public static function verifyOffline(string $publicKey, string $tokenOrPath, array $options = []): OfflineLicense
     {
-        $pk = self::publicKey($publicKey);
+        return self::checkOffline(self::signedOffline($publicKey, self::readLicenseToken($tokenOrPath)), $options);
+    }
+
+    private static function readLicenseToken(string $tokenOrPath): string
+    {
         $token = $tokenOrPath;
         if (strlen($token) < 4096 && strpos($token, "\n") === false && strpos($token, "\0") === false && @is_file($token)) {
             // A license file is a few hundred bytes: a huge one is refused before it is read.
@@ -501,20 +537,65 @@ final class LicenseClient
         if (strlen($token) > 65536) {
             throw new SignatureException('License file is too large (64 KB at most)');
         }
-        $parts = explode('.', trim($token));
+        return trim($token);
+    }
+
+    /** @return array<string,mixed> */
+    private static function signedOffline(string $publicKey, string $token): array
+    {
+        $pk = self::publicKey($publicKey);
+        $parts = explode('.', $token);
         if (count($parts) !== 2 || $parts[0] === '' || !self::verify($pk, $parts[0], $parts[1])) {
             throw new SignatureException('Invalid or tampered license file');
         }
-        $d = self::decodeObject($parts[0], 'license file', 'Invalid or tampered license file');
+        return self::decodeObject($parts[0], 'license file', 'Invalid or tampered license file');
+    }
+
+    private static function refuse(string $message, string $reason): InvalidLicenseException
+    {
+        $e = new InvalidLicenseException($message);
+        $e->reason = $reason;
+        return $e;
+    }
+
+    /**
+     * @param array<string,mixed> $d
+     * @param array<string,mixed> $options
+     */
+    private static function checkOffline(array $d, array $options): OfflineLicense
+    {
         if (isset($options['product_id']) && self::part($d['product_id'] ?? null) !== (string) $options['product_id']) {
             throw new ProductMismatchException('This license file is for a different product.');
         }
+        $dir = $options['state_dir'] ?? null;
+        $state = self::offlineState($dir);
+        $grant = isset($d['grant_id']) && is_string($d['grant_id']) ? $d['grant_id'] : null;
+        if ($grant !== null && in_array($grant, $state['returned'], true)) {
+            throw self::refuse('This license file was returned on this computer', 'returned');
+        }
+        $now = time();
+        $guard = ($options['clock_guard'] ?? true) !== false;
+        $issued = isset($d['issued_at']) && (is_int($d['issued_at']) || is_float($d['issued_at'])) ? (int) $d['issued_at'] : 0;
+        if ($guard) {
+            if ($issued !== 0 && $now < $issued - self::ISSUE_SKEW) {
+                throw self::refuse("This computer's clock is behind the license file's issue time. Set the correct date and time.", 'clock_behind');
+            }
+            if ($state['seen'] !== 0 && $now < $state['seen'] - self::CLOCK_ALLOWANCE) {
+                throw self::refuse("This computer's clock was set back. Set the correct date and time.", 'clock_set_back');
+            }
+        }
         $exp = $d['expires_at'] ?? null;
-        if ($exp !== null && $exp !== 0) {
+        if ($exp !== null && $exp !== 0 && $exp !== 0.0) {
             if (!is_int($exp) && !is_float($exp)) {
                 throw new InvalidLicenseException('License file has an unreadable expiry');
             }
-            if (time() > $exp) {
+            if ($now > $exp) {
+                // Check-in: the file ended but the key goes on, so a renewal gets a new one.
+                $keyEnd = $d['key_expires_at'] ?? null;
+                $keyGoesOn = $keyEnd === null || ((is_int($keyEnd) || is_float($keyEnd)) && $now < $keyEnd);
+                if (($d['renewable'] ?? null) === true && $keyGoesOn) {
+                    throw self::refuse('This license file needs renewing. Make a renewal code in the app and enter it at the activate page.', 'renewal_due');
+                }
                 throw new InvalidLicenseException('License file has expired');
             }
         }
@@ -524,16 +605,392 @@ final class LicenseClient
         if (!empty($d['os_lock']) && $d['os_lock'] !== Device::os()) {
             throw new InvalidLicenseException('License file is not valid on this operating system');
         }
+        // Remember the latest time seen (at most once an hour, to spare the disk).
+        if ($guard && ($state['seen'] === 0 || $now > $state['seen'] + 3600)) {
+            self::updateOfflineState($dir, static function (array $s) use ($now): array {
+                if ($now > $s['seen']) {
+                    $s['seen'] = $now;
+                }
+                return $s;
+            });
+        }
         $l = new OfflineLicense();
         $l->key = self::part($d['key'] ?? null);
         $l->productId = self::part($d['product_id'] ?? null);
         $l->customer = isset($d['customer']) ? self::part($d['customer']) : null;
-        $l->expiresAt = $exp === null || $exp === 0 ? null : (int) $exp;
+        $l->expiresAt = $exp === null || $exp === 0 || $exp === 0.0 ? null : (int) $exp;
         $l->hwid = !empty($d['hwid']) ? (string) $d['hwid'] : null;
         $l->osLock = !empty($d['os_lock']) ? (string) $d['os_lock'] : null;
         $l->features = is_array($d['features'] ?? null) ? $d['features'] : [];
+        $l->licenseId = isset($d['license_id']) && is_string($d['license_id']) ? $d['license_id'] : null;
+        $l->keyHint = isset($d['key_hint']) && is_string($d['key_hint']) ? $d['key_hint'] : null;
+        $l->issuedAt = $issued !== 0 ? $issued : null;
+        $l->grantId = $grant;
+        $l->nonce = isset($d['nonce']) && is_string($d['nonce']) ? $d['nonce'] : null;
+        $l->activateBy = isset($d['activate_by']) && (is_int($d['activate_by']) || is_float($d['activate_by'])) ? (int) $d['activate_by'] : null;
+        $l->renewable = ($d['renewable'] ?? null) === true;
+        $l->keyExpiresAt = isset($d['key_expires_at']) && (is_int($d['key_expires_at']) || is_float($d['key_expires_at'])) ? (int) $d['key_expires_at'] : null;
+        $l->credits = self::fileCredits($d);
         $l->raw = $d;
         return $l;
+    }
+
+    // What this machine remembers, in offline_state.json next to the device id: the latest
+    // time seen, open requests and returned files.
+    private static function offlineStateFile(?string $dir): string
+    {
+        return rtrim($dir !== null && $dir !== '' ? $dir : Device::dataDir(), '/\\') . '/offline_state.json';
+    }
+
+    /** @return array{seen:int,pending:array<string,int>,returned:list<string>,credits_used:array<string,int>} */
+    private static function offlineState(?string $dir): array
+    {
+        $raw = @file_get_contents(self::offlineStateFile($dir));
+        $j = is_string($raw) ? json_decode($raw, true) : null;
+        $s = ['seen' => 0, 'pending' => [], 'returned' => [], 'credits_used' => []];
+        if (!is_array($j)) {
+            return $s;
+        }
+        $s['seen'] = isset($j['seen']) && is_int($j['seen']) ? $j['seen'] : 0;
+        foreach (is_array($j['pending'] ?? null) ? $j['pending'] : [] as $n => $at) {
+            if (is_string($n) && is_int($at)) {
+                $s['pending'][$n] = $at;
+            }
+        }
+        foreach (is_array($j['returned'] ?? null) ? $j['returned'] : [] as $g) {
+            if (is_string($g)) {
+                $s['returned'][] = $g;
+            }
+        }
+        // Offline credits used, per version of a file ("grant:issued_at").
+        foreach (is_array($j['credits_used'] ?? null) ? $j['credits_used'] : [] as $k => $n) {
+            if (is_int($n)) {
+                $s['credits_used'][(string) $k] = $n;
+            }
+        }
+        return $s;
+    }
+
+    // Read, change and write in one go (written whole, then moved into place).
+    private static function updateOfflineState(?string $dir, callable $change): bool
+    {
+        $s = $change(self::offlineState($dir));
+        $file = self::offlineStateFile($dir);
+        $parent = dirname($file);
+        if (!is_dir($parent) && !@mkdir($parent, 0700, true) && !is_dir($parent)) {
+            return false;
+        }
+        $tmp = $file . '.' . getmypid() . '.' . bin2hex(random_bytes(4));
+        $out = ['seen' => $s['seen'], 'pending' => (object) $s['pending'], 'returned' => array_values($s['returned']), 'credits_used' => (object) ($s['credits_used'] ?? [])];
+        if (@file_put_contents($tmp, json_encode($out)) === false) {
+            return false;
+        }
+        @chmod($tmp, 0600);
+        if (!@rename($tmp, $file)) {
+            @unlink($tmp);
+            return false;
+        }
+        return true;
+    }
+
+    private static function codeUrl(?string $base, string $part, string $code): string
+    {
+        return rtrim($base !== null && $base !== '' ? $base : self::DEFAULT_ACTIVATE_URL, '/') . '#' . $part . '=' . $code;
+    }
+
+    /** @param array<string,mixed> $body */
+    private static function makeCode(string $prefix, array $body): string
+    {
+        return $prefix . rtrim(strtr(base64_encode((string) json_encode($body, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)), '+/', '-_'), '=');
+    }
+
+    // Remembered so only the answer to this request is taken (the newest 20, for 30
+    // days: a request may wait a while before someone answers it).
+    private static function addPending(?string $dir, string $nonce, int $now): bool
+    {
+        return self::updateOfflineState($dir, static function (array $s) use ($nonce, $now): array {
+            $s['pending'][$nonce] = $now;
+            $s['pending'] = array_filter($s['pending'], static function (int $t) use ($now): bool { return $t > $now - 30 * 86400; });
+            arsort($s['pending']);
+            $s['pending'] = array_slice($s['pending'], 0, 20, true);
+            return $s;
+        });
+    }
+
+    // Offline credits are counted per version of a file (a renewal is a new version).
+    /** @param array<string,mixed> $d */
+    private static function creditKey(array $d): string
+    {
+        $issued = isset($d['issued_at']) && (is_int($d['issued_at']) || is_float($d['issued_at'])) ? (int) $d['issued_at'] : 0;
+        return (string) ($d['grant_id'] ?? '') . ':' . $issued;
+    }
+
+    /** @param array<string,mixed> $d */
+    private static function fileCredits(array $d): ?int
+    {
+        return isset($d['credits']) && is_int($d['credits']) && $d['credits'] >= 0 ? $d['credits'] : null;
+    }
+
+    /**
+     * In a renewal or return code: the credits used from this file, and which version it is.
+     * @param array<string,mixed> $body
+     * @param array<string,mixed> $d
+     * @param array<string,mixed> $state
+     * @return array<string,mixed>
+     */
+    private static function creditReport(array $body, array $d, array $state): array
+    {
+        if (self::fileCredits($d) === null) {
+            return $body;
+        }
+        $body['u'] = $state['credits_used'][self::creditKey($d)] ?? 0;
+        $body['i'] = isset($d['issued_at']) && (is_int($d['issued_at']) || is_float($d['issued_at'])) ? (int) $d['issued_at'] : 0;
+        return $body;
+    }
+
+    /**
+     * @param array<string,mixed> $s
+     * @return array<string,mixed>
+     */
+    private static function dropCounts(array $s, string $grant): array
+    {
+        foreach (array_keys($s['credits_used']) as $k) {
+            if (strncmp((string) $k, $grant . ':', strlen($grant) + 1) === 0) {
+                unset($s['credits_used'][$k]);
+            }
+        }
+        return $s;
+    }
+
+    /**
+     * Offline credits: spend $amount of the usage credits the file carries (the .lic text or
+     * a path to it), with no network. The file passes every check of verifyOffline() first.
+     * Throws UsageExceededException when they would run past what the file carries (nothing
+     * spent), and InvalidLicenseException reason "no_offline_credits" for a file without
+     * credits. $amount 0 only reads the count. Renewal and return codes report the count, so
+     * the unused credits go back to the key. If the count can't be saved, nothing is spent.
+     * @param array{product_id?:string,hwid?:string,clock_guard?:bool,state_dir?:string} $options
+     */
+    public static function useOfflineCredits(string $publicKey, string $tokenOrPath, int $amount = 1, array $options = []): OfflineCredits
+    {
+        if ($amount < 0 || $amount > 1000000) {
+            throw new ConfigException('amount must be a whole number from 0 to 1000000');
+        }
+        $l = self::verifyOffline($publicKey, $tokenOrPath, $options);
+        if ($l->credits === null || $l->grantId === null) {
+            throw self::refuse('This license file carries no usage credits.', 'no_offline_credits');
+        }
+        $credits = $l->credits;
+        $grant = $l->grantId;
+        $k = self::creditKey($l->raw);
+        $dir = $options['state_dir'] ?? null;
+        $used = self::offlineState($dir)['credits_used'][$k] ?? 0;
+        if ($amount === 0) {
+            return new OfflineCredits($used, max(0, $credits - $used), $credits);
+        }
+        $over = false;
+        $saved = self::updateOfflineState($dir, static function (array $s) use ($k, $amount, $credits, $grant, &$used, &$over): array {
+            $used = $s['credits_used'][$k] ?? 0;
+            if ($used + $amount > $credits) {
+                $over = true;
+                return $s;
+            }
+            $used += $amount;
+            $s = self::dropCounts($s, $grant); // older versions of this file are settled
+            $s['credits_used'][$k] = $used;
+            return $s;
+        });
+        if ($over) {
+            throw new UsageExceededException("This license file's usage credits are used up ($used of $credits). Renew it for more.",
+                ['used' => $used, 'limit' => $credits, 'remaining' => max(0, $credits - $used)]);
+        }
+        if (!$saved) {
+            throw new ConfigException('The credits could not be counted in ' . dirname(self::offlineStateFile($dir)) . ': set LICERS_HWID_DIR to a folder the app can write.');
+        }
+        return new OfflineCredits($used, $credits - $used, $credits);
+    }
+
+    /**
+     * Check-in: a renewal code made from the machine's current file (the .lic text or a path
+     * to it), for any connected phone or computer (or show ->url as a QR code). The answer is
+     * a new file for this machine, taken with activateOffline() like a first answer; it
+     * replaces the old one. Works before the file ends and up to 30 days after, while the key
+     * is still good. The code holds no license key.
+     * @param array{app_version?:string,activate_url?:string,state_dir?:string} $options
+     */
+    public static function createOfflineRenewal(string $publicKey, string $tokenOrPath, array $options = []): OfflineCode
+    {
+        $d = self::signedOffline($publicKey, self::readLicenseToken($tokenOrPath));
+        $grant = isset($d['grant_id']) && is_string($d['grant_id']) ? $d['grant_id'] : null;
+        $lid = isset($d['license_id']) && is_string($d['license_id']) && $d['license_id'] !== '' ? $d['license_id'] : null;
+        if ($grant === null || $lid === null) {
+            throw self::refuse("This license file can't be renewed with a code: make a new request code.", 'not_renewable');
+        }
+        $dir = $options['state_dir'] ?? null;
+        $state = self::offlineState($dir);
+        if (in_array($grant, $state['returned'], true)) {
+            throw self::refuse('This license file was returned on this computer', 'returned');
+        }
+        $nonce = rtrim(strtr(base64_encode(random_bytes(16)), '+/', '-_'), '=');
+        $now = time();
+        $body = self::creditReport(['g' => $grant, 'l' => $lid, 'h' => !empty($d['hwid']) ? (string) $d['hwid'] : null, 'n' => $nonce, 't' => $now], $d, $state);
+        if (!empty($options['app_version'])) {
+            $body['av'] = substr((string) $options['app_version'], 0, 50);
+        }
+        if (!self::addPending($dir, $nonce, $now)) {
+            throw new ConfigException('The renewal could not be saved in ' . dirname(self::offlineStateFile($dir)) . ': set LICERS_HWID_DIR to a folder the app can write.');
+        }
+        $code = self::makeCode('LCN1.', $body);
+        return new OfflineCode($code, self::codeUrl($options['activate_url'] ?? null, 'n', $code), $nonce);
+    }
+
+    /**
+     * Air-gapped activation, step 1, on the offline machine: a request code to carry to any
+     * connected phone or computer (or show ->url as a QR code). The code holds the license
+     * key, so treat it like the key. Take the answer with activateOffline().
+     * @param array{product_id?:string,hwid?:string,device_name?:string,app_version?:string,activate_url?:string,state_dir?:string} $options
+     */
+    public static function createOfflineRequest(string $key, array $options = []): OfflineCode
+    {
+        $k = trim($key);
+        if ($k === '') {
+            throw new ConfigException('key is required');
+        }
+        $nonce = rtrim(strtr(base64_encode(random_bytes(16)), '+/', '-_'), '=');
+        $now = time();
+        $body = ['k' => $k, 'h' => (string) ($options['hwid'] ?? Device::id()), 'os' => substr(PHP_OS_FAMILY . ' ' . php_uname('r'), 0, 60), 'n' => $nonce, 't' => $now];
+        if (!empty($options['product_id'])) {
+            $body['p'] = (string) $options['product_id'];
+        }
+        if (!empty($options['app_version'])) {
+            $body['av'] = substr((string) $options['app_version'], 0, 50);
+        }
+        $name = trim((string) ($options['device_name'] ?? php_uname('n')));
+        $name = function_exists('mb_substr') ? mb_substr($name, 0, 100) : substr($name, 0, 100);
+        if ($name !== '') {
+            $body['dn'] = $name;
+        }
+        $dir = $options['state_dir'] ?? null;
+        if (!self::addPending($dir, $nonce, $now)) {
+            throw new ConfigException('The request could not be saved in ' . dirname(self::offlineStateFile($dir)) . ': set LICERS_HWID_DIR to a folder the app can write.');
+        }
+        $code = self::makeCode('LCR1.', $body);
+        return new OfflineCode($code, self::codeUrl($options['activate_url'] ?? null, 'r', $code), $nonce);
+    }
+
+    /**
+     * Air-gapped activation, step 2: take the answer (the .lic text or a path to it). It
+     * must answer a request this machine made, within its 7 days, and pass every check of
+     * verifyOffline(). Saved to $savePath (folders made if needed); the request is used up,
+     * so the same answer is not taken twice.
+     * @param array{product_id?:string,hwid?:string,clock_guard?:bool,state_dir?:string} $options
+     */
+    public static function activateOffline(string $publicKey, string $response, string $savePath, array $options = []): OfflineLicense
+    {
+        if ($savePath === '') {
+            throw new ConfigException('savePath is required: where the app keeps its license file');
+        }
+        $token = self::readLicenseToken($response);
+        $l = self::checkOffline(self::signedOffline($publicKey, $token), $options);
+        $dir = $options['state_dir'] ?? null;
+        if ($l->nonce === null || !array_key_exists($l->nonce, self::offlineState($dir)['pending'])) {
+            throw self::refuse("This license file doesn't answer a request made on this computer (or it was already used). Make a new request code.", 'not_requested');
+        }
+        if ($l->activateBy !== null && time() > $l->activateBy) {
+            throw self::refuse('This license file had to be put on the computer within 7 days of being made. Make a new request code.', 'activation_window');
+        }
+        $parent = dirname($savePath);
+        if (!is_dir($parent) && !@mkdir($parent, 0700, true) && !is_dir($parent)) {
+            throw new ConfigException('The license file could not be saved in ' . $parent);
+        }
+        $tmp = $savePath . '.' . getmypid() . '.tmp';
+        $written = @file_put_contents($tmp, $token . "\n") !== false;
+        @chmod($tmp, 0600);
+        if (!$written || !@rename($tmp, $savePath)) {
+            @unlink($tmp);
+            throw new ConfigException('The license file could not be saved to ' . $savePath);
+        }
+        $nonce = $l->nonce;
+        self::updateOfflineState($dir, static function (array $s) use ($nonce): array {
+            unset($s['pending'][$nonce]);
+            return $s;
+        });
+        return $l;
+    }
+
+    /**
+     * Give an offline file back: the file is deleted and this machine won't take it again;
+     * carry the return code to the activate page to free its device place for another
+     * computer. Works for files made since return codes came in (they carry a grant id).
+     * The signature is checked first, so a stray file is never deleted by mistake.
+     * @param array{activate_url?:string,state_dir?:string} $options
+     */
+    public static function returnOffline(string $publicKey, string $path, array $options = []): OfflineCode
+    {
+        if (!@is_file($path)) {
+            throw new ConfigException('Pass the path of the license file to return: it is deleted.');
+        }
+        $d = self::signedOffline($publicKey, self::readLicenseToken($path));
+        $grant = isset($d['grant_id']) && is_string($d['grant_id']) ? $d['grant_id'] : null;
+        $lid = isset($d['license_id']) && is_string($d['license_id']) && $d['license_id'] !== '' ? $d['license_id'] : null;
+        if ($grant === null || $lid === null) {
+            throw self::refuse('This license file is older than return codes: ask the seller to free its place.', 'no_return');
+        }
+        $dir = $options['state_dir'] ?? null;
+        $ret = self::creditReport(['g' => $grant, 'l' => $lid, 'h' => !empty($d['hwid']) ? (string) $d['hwid'] : null, 't' => time()], $d, self::offlineState($dir));
+        $saved = self::updateOfflineState($dir, static function (array $s) use ($grant): array {
+            $s = self::dropCounts($s, $grant);
+            $s['returned'] = array_slice(array_merge([$grant], array_values(array_filter($s['returned'], static function (string $g) use ($grant): bool { return $g !== $grant; }))), 0, 200);
+            return $s;
+        });
+        if (!$saved) {
+            throw new ConfigException('The return could not be saved in ' . dirname(self::offlineStateFile($dir)) . ': set LICERS_HWID_DIR to a folder the app can write.');
+        }
+        if (@is_file($path) && !@unlink($path)) {
+            throw new ConfigException('The license file could not be deleted: ' . $path);
+        }
+        $code = self::makeCode('LCX1.', $ret);
+        return new OfflineCode($code, self::codeUrl($options['activate_url'] ?? null, 'x', $code));
+    }
+
+    /** This client's page for request and return codes (the API address + /activate). */
+    public function activateUrl(): string
+    {
+        return rtrim($this->apiUrl, '/') . '/activate';
+    }
+
+    /**
+     * createOfflineRequest() with this client's product, app version, device and activate page.
+     * @param array{device_name?:string,state_dir?:string} $options
+     */
+    public function offlineRequest(string $key, array $options = []): OfflineCode
+    {
+        return self::createOfflineRequest($key, $options + array_filter([
+            'product_id' => $this->productId, 'app_version' => $this->appVersion, 'hwid' => $this->device(), 'activate_url' => $this->activateUrl(),
+        ], static function ($v): bool { return $v !== null && $v !== ''; }));
+    }
+
+    /**
+     * createOfflineRenewal() for the saved file at $path, with this client's key, app version
+     * and activate page. Take the answer with activateOffline(): it replaces the file.
+     * @param array{state_dir?:string} $options
+     */
+    public function offlineRenewal(string $path, array $options = []): OfflineCode
+    {
+        return self::createOfflineRenewal(base64_encode($this->pk), $path, $options + array_filter([
+            'app_version' => $this->appVersion, 'activate_url' => $this->activateUrl(),
+        ], static function ($v): bool { return $v !== null && $v !== ''; }));
+    }
+
+    /**
+     * useOfflineCredits() for the saved file at $path, with this client's key, product and device.
+     * @param array{hwid?:string,clock_guard?:bool,state_dir?:string,product_id?:string} $options
+     */
+    public function offlineCredits(string $path, int $amount = 1, array $options = []): OfflineCredits
+    {
+        return self::useOfflineCredits(base64_encode($this->pk), $path, $amount, $options + array_filter([
+            'product_id' => $this->productId, 'hwid' => $this->device(),
+        ], static function ($v): bool { return $v !== null && $v !== ''; }));
     }
 
     // ---- sign in instead of a key ------------------------------------------------------
@@ -581,7 +1038,11 @@ final class LicenseClient
     /** End a sign-in on the server. Forget the token yourself too. */
     public function signOut(string $token): void
     {
-        $this->post('/api/v1/signout', ['token' => $token]);
+        [$status, $d] = $this->post('/api/v1/signout', ['token' => $token]);
+        // Only a confirmed sign-out counts (a refusal is not reported as done).
+        if ($status !== 200 || ($d['status'] ?? null) !== 'signed_out') {
+            throw new SignInException(isset($d['error']) && is_string($d['error']) ? $d['error'] : 'The server did not confirm the sign-out', $status);
+        }
     }
 
     // ---- inside ---------------------------------------------------------------------------
@@ -718,6 +1179,11 @@ final class LicenseClient
         // Throttled is not refused, on every call (usage, variables, updates too):
         // a busy server must not tell a paying customer the key is invalid.
         if ($status === 429) {
+            // The seller's quota text, when that is the reason, is kept.
+            $q = json_decode((string) $text, true, 8);
+            if (is_array($q) && ($q['code'] ?? null) === 'quota_exceeded' && is_string($q['error'] ?? null) && trim($q['error']) !== '') {
+                throw new RateLimitedException(preg_match('/^.{0,500}/us', $q['error'], $m) ? $m[0] : substr($q['error'], 0, 500), 'quota_exceeded');
+            }
             throw new RateLimitedException('The license server asked to slow down (HTTP 429). Try again in a minute.');
         }
         if ($status >= 500) {
@@ -726,7 +1192,11 @@ final class LicenseClient
         if ($status >= 300 && $status < 400) {
             throw new ProtocolException('The license server answered with a redirect (HTTP ' . $status . '), which is never followed. Check api_url.');
         }
-        if ($text === '') {
+        // A 200 always carries a body: an empty one is a cut-off answer, not a verdict.
+        if (trim($text) === '') {
+            if ($status === 200) {
+                throw new ProtocolException('The license server sent an empty answer (HTTP 200)');
+            }
             return [$status, []];
         }
         $d = json_decode($text, true, 32, JSON_BIGINT_AS_STRING);

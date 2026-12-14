@@ -121,7 +121,8 @@ final class Device
         return null;
     }
 
-    private static function dataDir(): string
+    /** @internal The SDK's data folder (LICERS_HWID_DIR, else the user's data folder + licers). */
+    public static function dataDir(): string
     {
         $env = static function (string $n): ?string { $v = getenv($n); return is_string($v) && $v !== '' ? $v : null; };
         $home = $env('HOME') ?: ($env('USERPROFILE') ?: sys_get_temp_dir());

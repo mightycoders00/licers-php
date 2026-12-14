@@ -16,6 +16,14 @@ class NetworkException extends LicenseException
 /** The server asked to slow down (HTTP 429). Temporary: not a verdict on the key. */
 class RateLimitedException extends NetworkException
 {
+    /** @var string|null The server's reason, when it gave one: "quota_exceeded" (the seller's monthly check quota is used up; the message is the seller's text). */
+    public $reason = null;
+
+    public function __construct(string $message, ?string $reason = null)
+    {
+        parent::__construct($message);
+        $this->reason = $reason;
+    }
 }
 
 /** The server answered 5xx: an outage, not a verdict on the key. */
@@ -36,6 +44,11 @@ class SignatureException extends LicenseException
 /** The server refused the key: invalid, expired, revoked, blocked... */
 class InvalidLicenseException extends LicenseException
 {
+    /**
+     * @var string|null The server's reason, when it gave one (deactivate(): "invalid_key",
+     * "not_activated", "deactivation_off", "deactivation_limit"). Not getCode(): that is PHP's own.
+     */
+    public $reason = null;
 }
 
 /** Correctly signed, but for another of your products. */

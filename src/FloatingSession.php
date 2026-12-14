@@ -89,9 +89,13 @@ final class FloatingSession
     private function extend(string $end): void
     {
         $t = strtotime($end);
-        $left = $t === false ? 2 * $this->interval : max(0, min($t - time(), 86400));
-        $this->deadline = self::clock() + max($left, $this->interval) + self::GRACE;
-        $this->next = self::clock() + $this->interval;
+        $raw = $t === false ? 2 * $this->interval : min($t - time(), 86400);
+        $left = max(0, $raw);
+        // The seat lasts what the server signed plus the grace, never more (a short
+        // lease is not stretched to the interval, and the grace of a lease already past
+        // its end is only what is left of it), and is renewed before it ends.
+        $this->deadline = self::clock() + max(0, $raw + self::GRACE);
+        $this->next = self::clock() + ($left > 0 ? min($this->interval, max(1, $left / 2)) : $this->interval);
         // Nothing, not even the grace for a lost connection, runs past the server file.
         if ($this->notAfter !== null) {
             $this->deadline = min($this->deadline, $this->notAfter);

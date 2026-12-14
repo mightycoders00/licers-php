@@ -160,6 +160,55 @@ if ($license->feature('pro') === true) {
 - The expiry uses the computer’s own clock.
 - A blank device id makes a file that works on any computer.
 
+## With a request code (no device id to type)
+
+The offline app shows a request code. The customer opens
+https://licers.com/activate on any phone or computer that is online, pastes the
+code, and brings the signed file back. Turn on "Customers activate offline" for
+the product on the Products page (or paste the code in the dashboard where the
+device id goes). The answer must come from a request this computer made, within
+7 days, and is taken once. The SDK also refuses a file when the computer's clock
+was set back.
+
+```php
+$req = $client->offlineRequest($key);   // show $req->code, or $req->url as a QR code
+$lic = LicenseClient::activateOffline($publicKey, $answer, 'license.lic', ['product_id' => $productId]);
+LicenseClient::verifyOffline($publicKey, 'license.lic', ['product_id' => $productId]);   // every start
+echo LicenseClient::returnOffline($publicKey, 'license.lic')->code;   // moving computers
+```
+
+A return code entered at /activate frees the device place (it counts against the
+product's device removals per 30 days). Refusals throw `InvalidLicenseException`; `$e->reason` says why: `not_requested`, `activation_window`,
+`returned`, `clock_set_back`, `clock_behind`.
+
+## Check-in (files that must be renewed)
+
+With "Files must be renewed" on for the product, every offline file ends within
+that many days. Before then the app makes a renewal code from its file (no key
+needed); the customer enters it at /activate and brings the new file back. It
+works only while the key is still good, so a revoked or ended key reaches the
+computer in time. When a file ends and the key goes on, the check refuses it
+with the code `renewal_due`.
+
+```php
+$ren = $client->offlineRenewal('license.lic');   // show $ren->code, or $ren->url as a QR code
+LicenseClient::activateOffline($publicKey, $answer, 'license.lic', ['product_id' => $productId]);   // replaces the old file
+```
+
+## Usage credits offline
+
+With "Offline usage credits" on for the product, every offline file carries up to
+that many of the key's usage credits (taken from its balance when the file is made
+or renewed). The app spends them with no network, never past what the file
+carries. Renewal and return codes report how many were used, and the rest go back
+to the key. The count is kept on the computer, so pair it with "Files must be
+renewed" to keep a deleted count from mattering for long.
+
+```php
+$c = $client->offlineCredits('license.lic', 1);   // 0 only reads: $c->used, $c->remaining, $c->credits
+// UsageExceededException when used up; InvalidLicenseException reason "no_offline_credits" without credits
+```
+
 ## Sign in with email
 
 Instead of a key: the customer signs in to the customer portal with the email on
@@ -192,6 +241,21 @@ seat limit come from that file, and no seat lasts beyond the file. License-serve
 mode must be on: only then are the server's answers trusted, and only for
 validating and seats. Usage credits, remote variables and update checks always
 come from Licers itself.
+
+## Deactivate this computer
+
+Your app's "Deactivate" button: frees this computer's place on the key, so the
+customer can use it on another computer without asking you. It counts against
+the same 30-day allowance as removals in the customer portal (Portal settings).
+
+```php
+$left = $client->deactivate($key);   // InvalidLicenseException: $e->reason says why
+```
+
+A refusal says why: not activated on this computer, or the seller's rules (turned
+off, or the allowance used up; the message says whom to contact). A network
+error means it may still be activated. Forget the key on this device after a
+success.
 
 ## Usage credits
 
@@ -315,6 +379,7 @@ In the dashboard: add the version and its download link on the Releases page.
 require __DIR__ . '/vendor/autoload.php';
 
 use Licers\LicenseClient;
+use Licers\SignatureException;
 
 $client = new LicenseClient('YOUR_PUBLIC_KEY', [   // safe to ship inside your app
     'product_id' => 'YOUR_PRODUCT_ID',   // your product: refuses keys for your other products
@@ -327,9 +392,15 @@ $update = $client->checkUpdate($key, '2.4.1', 'stable');   // or 'beta'
 if ($update->updateAvailable) {
     echo 'New version: ', $update->version, PHP_EOL;
     echo "What's new: ", $update->notes, PHP_EOL;
-    // The answer is signed, but downloadUrl and notes are not: check the URL is
-    // on your own host, and verify the file against a hash you publish.
     echo 'Download: ', $update->downloadUrl, PHP_EOL;
+    // The answer and the file's SHA-256 are signed; downloadUrl and notes are not.
+    // Save the download to a file, then check it before you run or install it:
+    try {
+        LicenseClient::verifyDownload($update, 'downloaded-setup.exe');
+        echo 'The download is genuine: safe to install.', PHP_EOL;
+    } catch (SignatureException $e) {
+        echo 'Do not install it: ', $e->getMessage(), PHP_EOL;
+    }
 } else {
     echo 'You have the latest version.', PHP_EOL;
 }

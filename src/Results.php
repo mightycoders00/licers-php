@@ -126,6 +126,24 @@ final class OfflineLicense
     public $osLock;
     /** @var array<string,mixed> */
     public $features = [];
+    /** @var string|null Format 2: the key's id and its last 4 characters (the key itself is not in the file). */
+    public $licenseId;
+    /** @var string|null */
+    public $keyHint;
+    /** @var int|null When the file was made (Unix time). */
+    public $issuedAt;
+    /** @var string|null The file's own id: a return code names it (null in older files). */
+    public $grantId;
+    /** @var string|null In a file answering a request code: that request's one-time number. */
+    public $nonce;
+    /** @var int|null In a file answering a request code: by when (Unix time) it must be taken. */
+    public $activateBy;
+    /** @var bool True when the seller wants the file renewed before it ends (check-in): see createOfflineRenewal(). */
+    public $renewable = false;
+    /** @var int|null In a renewable file: when the key itself ends (Unix time), null = never. */
+    public $keyExpiresAt;
+    /** @var int|null Offline credits: how many of the key's usage credits the app may spend with this file (useOfflineCredits()); null = none. */
+    public $credits;
     /** @var array<string,mixed> */
     public $raw = [];
 
@@ -136,5 +154,41 @@ final class OfflineLicense
     public function feature(string $name, $default = null)
     {
         return array_key_exists($name, $this->features) ? $this->features[$name] : $default;
+    }
+}
+
+/** What useOfflineCredits() reports. */
+final class OfflineCredits
+{
+    /** @var int Spent from this file so far. */
+    public $used;
+    /** @var int Left in this file. */
+    public $remaining;
+    /** @var int What the file carries. */
+    public $credits;
+
+    public function __construct(int $used, int $remaining, int $credits)
+    {
+        $this->used = $used;
+        $this->remaining = $remaining;
+        $this->credits = $credits;
+    }
+}
+
+/** A code for the offline machine to show, and the page address with it (for a QR code). */
+final class OfflineCode
+{
+    /** @var string */
+    public $code;
+    /** @var string */
+    public $url;
+    /** @var string|null The request's one-time number (request codes only). */
+    public $nonce;
+
+    public function __construct(string $code, string $url, ?string $nonce = null)
+    {
+        $this->code = $code;
+        $this->url = $url;
+        $this->nonce = $nonce;
     }
 }

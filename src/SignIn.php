@@ -61,7 +61,8 @@ final class SignIn
             case 'expired':
                 throw new SignInExpiredException($error ?: 'The sign-in code ran out');
             case 'slow_down':
-                $this->interval = max($this->interval, is_int($d['interval'] ?? null) ? $d['interval'] : $this->interval + 2);
+                // At most a minute between asks, whatever the answer says.
+                $this->interval = min(60, max($this->interval, is_int($d['interval'] ?? null) ? max(1, min(60, $d['interval'])) : $this->interval + 2));
                 return null;
         }
         return null;
@@ -75,7 +76,8 @@ final class SignIn
     {
         $end = time() + ($timeout > 0 ? min($timeout, $this->expiresIn + 60) : $this->expiresIn + 60);
         while (true) {
-            sleep(max(1, $this->interval));
+            // Never sleeps past the time the sign-in (or the caller) has left.
+            sleep(max(0, min($this->interval, 60, $end - time())));
             try {
                 $t = $this->check();
                 if ($t !== null) {

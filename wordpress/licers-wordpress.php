@@ -149,11 +149,20 @@ if ( ! class_exists( 'Licers_WP_1_2_0', false ) ) :
 			}
 		}
 
-		/** One website is one device. A site keeps the id it was activated with. */
+		/**
+		 * One website is one device. A site keeps the id it was activated with while
+		 * that id still names this site (with or without its port, as kit 1.0.0 made
+		 * it). A copy of the database on another address is another site: its saved
+		 * answer no longer verifies, and it takes its own device place.
+		 */
 		private function device() {
 			$s = $this->stored();
-			if ( ! empty( $s['device'] ) && is_string( $s['device'] ) ) {
+			if ( ! empty( $s['device'] ) && is_string( $s['device'] )
+				&& ( $s['device'] === $this->site_id( true ) || $s['device'] === $this->site_id( false ) ) ) {
 				return $s['device'];
+			}
+			if ( ! empty( $s['device'] ) ) {
+				return $this->site_id( true );
 			}
 			// Activated with kit 1.0.0: keep that id, so the site keeps its device place.
 			return $this->site_id( empty( $s['key'] ) );
@@ -252,7 +261,7 @@ if ( ! class_exists( 'Licers_WP_1_2_0', false ) ) :
 		private function ask( $key, $device = null ) {
 			$n      = bin2hex( random_bytes( 8 ) );
 			$device = null === $device ? $this->device() : $device;
-			list( $code, $d ) = $this->post( '/api/v1/validate', array( 'key' => $key, 'hwid' => $device, 'nonce' => $n, 'device_name' => substr( $device, 5, 100 ), 'platform' => 'WordPress ' . get_bloginfo( 'version' ), 'app_version' => substr( (string) $this->version, 0, 40 ) ) );
+			list( $code, $d ) = $this->post( '/api/v1/validate', array( 'key' => $key, 'product_id' => $this->product, 'hwid' => $device, 'nonce' => $n, 'device_name' => substr( $device, 5, 100 ), 'platform' => 'WordPress ' . get_bloginfo( 'version' ), 'app_version' => substr( (string) $this->version, 0, 40 ) ) );
 			if ( 0 === $code ) {
 				return array( 'ok' => false, 'network' => true, 'message' => __( 'The license server could not be reached. Please try again later.' ), 'answer' => null );
 			}
@@ -336,7 +345,7 @@ if ( ! class_exists( 'Licers_WP_1_2_0', false ) ) :
 			}
 			$n = bin2hex( random_bytes( 8 ) );
 			// The site id too, so the seller's device blocklist applies to updates as well.
-			list( $code, $d ) = $this->post( '/api/v1/update', array( 'key' => $s['key'], 'hwid' => $this->device(), 'current_version' => (string) $this->version, 'channel' => 'stable', 'nonce' => $n ) );
+			list( $code, $d ) = $this->post( '/api/v1/update', array( 'key' => $s['key'], 'product_id' => $this->product, 'hwid' => $this->device(), 'current_version' => (string) $this->version, 'channel' => 'stable', 'nonce' => $n ) );
 			$out = array();
 			// Version 2 of the signed answer also covers the file's SHA-256; an update
 			// without one is not installed (the seller adds it to the release).
