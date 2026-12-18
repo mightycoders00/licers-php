@@ -139,7 +139,7 @@ echo 'Device id: ', Device::id(), PHP_EOL;
 // 2. The customer saves the file next to your app. No network is used here.
 try {
     $license = LicenseClient::verifyOffline('YOUR_PUBLIC_KEY', 'license.lic', [
-        'product_id' => 'YOUR_PRODUCT_ID',   // your product
+        'product_id' => 'YOUR_PRODUCT_ID',   // required: files for your other products are refused
     ]);
 } catch (SignatureException $e) {
     echo 'The license file is missing, damaged or was edited.', PHP_EOL;
@@ -408,6 +408,15 @@ if ($update->updateAvailable) {
 ```
 
 - The answer is signed, including “no update”. The download link is not: check its host and the file’s hash.
+
+## Upgrading from 1.x
+
+2.0.0 changes one thing: **offline checks need your product id.**
+`verifyOffline`, `activateOffline` and `useOfflineCredits` throw
+`ConfigException` when `'product_id'` is missing or empty, before the file is
+read. A client's `offlineCredits()` fills it from the client's `product_id`. One
+keypair signs every product of your account, so without it a file for a cheaper
+product would pass. Everything else works as in 1.4.
 
 ## Errors
 

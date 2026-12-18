@@ -11,7 +11,7 @@ namespace Licers;
 final class LicenseClient
 {
     /** This SDK's version, sent in the User-Agent. */
-    public const VERSION = '1.4.1';
+    public const VERSION = '2.0.0';
     /** The hosted Licers API. Change it with the api_url option (a local license server). */
     public const DEFAULT_API = 'https://licers.com';
     private const MAX_ANSWER = 1048576;
@@ -518,12 +518,22 @@ final class LicenseClient
      * expiry, device and operating system. The expiry uses the local clock, which the
      * customer controls; the SDK remembers the latest time it has seen and refuses a clock
      * set back more than a day (clock_guard => false turns that off). Keep offline files
-     * short-lived.
-     * @param array{product_id?:string,hwid?:string,clock_guard?:bool,state_dir?:string} $options
+     * short-lived. product_id is required (2.0.0): without it a ConfigException is thrown
+     * before the file is read, because one account key signs the files of all your products.
+     * @param array{product_id:string,hwid?:string,clock_guard?:bool,state_dir?:string} $options
      */
     public static function verifyOffline(string $publicKey, string $tokenOrPath, array $options = []): OfflineLicense
     {
+        self::requireProduct($options);
         return self::checkOffline(self::signedOffline($publicKey, self::readLicenseToken($tokenOrPath)), $options);
+    }
+
+    /** @param array<string,mixed> $options */
+    private static function requireProduct(array $options): void
+    {
+        if (!isset($options['product_id']) || !is_string($options['product_id']) || $options['product_id'] === '') {
+            throw new ConfigException("product_id is required: pass your product id (or product_id to the LicenseClient). One account key signs the offline files of all your products, so without it a file for another of your products would pass.");
+        }
     }
 
     private static function readLicenseToken(string $tokenOrPath): string
@@ -566,7 +576,7 @@ final class LicenseClient
      */
     private static function checkOffline(array $d, array $options): OfflineLicense
     {
-        if (isset($options['product_id']) && self::part($d['product_id'] ?? null) !== (string) $options['product_id']) {
+        if (self::part($d['product_id'] ?? null) !== (string) $options['product_id']) {
             throw new ProductMismatchException('This license file is for a different product.');
         }
         $dir = $options['state_dir'] ?? null;
@@ -892,6 +902,7 @@ final class LicenseClient
         if ($savePath === '') {
             throw new ConfigException('savePath is required: where the app keeps its license file');
         }
+        self::requireProduct($options);
         $token = self::readLicenseToken($response);
         $l = self::checkOffline(self::signedOffline($publicKey, $token), $options);
         $dir = $options['state_dir'] ?? null;
@@ -990,6 +1001,9 @@ final class LicenseClient
      */
     public function offlineCredits(string $path, int $amount = 1, array $options = []): OfflineCredits
     {
+        if (($options['product_id'] ?? '') === '') {
+            unset($options['product_id']);   // the client's product fills it
+        }
         return self::useOfflineCredits(base64_encode($this->pk), $path, $amount, $options + array_filter([
             'product_id' => $this->productId, 'hwid' => $this->device(),
         ], static function ($v): bool { return $v !== null && $v !== ''; }));
