@@ -30,7 +30,7 @@ $result = $client->validateCached($key, '/path/outside/web/root/license.json');
 [`wordpress/licers-wordpress.php`](wordpress/licers-wordpress.php) is one file without dependencies: license page,
 checks twice a day, entitlements and automatic updates. Its header shows how to use it.
 
-Your public key and product id are on the dashboard’s [Integration](https://app.licers.com/developers/integration) page. The public key is safe to ship inside your app. Each example below is a complete file.
+Your public key and product id are on the dashboard’s [Integration](https://app.licers.com/developers/integration) page. The public key is safe to ship inside your app. The longer examples below are complete files; the short ones show only the calls to add.
 
 ## Check a key
 
@@ -200,9 +200,10 @@ LicenseClient::activateOffline($publicKey, $answer, 'license.lic', ['product_id'
 With "Offline usage credits" on for the product, every offline file carries up to
 that many of the key's usage credits (taken from its balance when the file is made
 or renewed). The app spends them with no network, never past what the file
-carries. Renewal and return codes report how many were used, and the rest go back
-to the key. The count is kept on the computer, so pair it with "Files must be
-renewed" to keep a deleted count from mattering for long.
+carries. Credits a file doesn't use stay spent; a renewed file carries a fresh
+allowance. The count is kept on the computer: someone who deletes it can spend the
+file's credits again until the file ends, so keep files short with "Files must be
+renewed".
 
 ```php
 $c = $client->offlineCredits('license.lic', 1);   // 0 only reads: $c->used, $c->remaining, $c->credits

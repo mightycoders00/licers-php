@@ -10,7 +10,9 @@ namespace Licers;
  */
 final class LicenseClient
 {
-    public const VERSION = '1.4.0';
+    /** This SDK's version, sent in the User-Agent. */
+    public const VERSION = '1.4.1';
+    /** The hosted Licers API. Change it with the api_url option (a local license server). */
     public const DEFAULT_API = 'https://licers.com';
     private const MAX_ANSWER = 1048576;
 
@@ -767,8 +769,8 @@ final class LicenseClient
      * a path to it), with no network. The file passes every check of verifyOffline() first.
      * Throws UsageExceededException when they would run past what the file carries (nothing
      * spent), and InvalidLicenseException reason "no_offline_credits" for a file without
-     * credits. $amount 0 only reads the count. Renewal and return codes report the count, so
-     * the unused credits go back to the key. If the count can't be saved, nothing is spent.
+     * credits. $amount 0 only reads the count. The key's balance took the file's credits when
+     * it was made or renewed; what the app doesn't use stays spent. If the count can't be saved, nothing is spent.
      * @param array{product_id?:string,hwid?:string,clock_guard?:bool,state_dir?:string} $options
      */
     public static function useOfflineCredits(string $publicKey, string $tokenOrPath, int $amount = 1, array $options = []): OfflineCredits
