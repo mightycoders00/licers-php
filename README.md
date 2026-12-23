@@ -158,7 +158,8 @@ if ($license->feature('pro') === true) {
 
 - Revoking a key can’t reach a file you already sent, so give files a short life.
 - The expiry uses the computer’s own clock.
-- A blank device id makes a file that works on any computer.
+- A file for every computer must be chosen on purpose: tick Any device (the API: any_device: true). A blank device id is refused.
+- Air-gapped machines can also use a request code instead of the device id: see Air-gapped activation in the docs.
 
 ## With a request code (no device id to type)
 
@@ -285,8 +286,10 @@ if (!$result->valid) {
 
 echo 'Left: ', $client->getUsage($key)->remaining ?? 'no limit', PHP_EOL;   // reads only
 
+// Save this id with the job BEFORE spending. After a lost answer, call again with the same id and amount: within 7 days it is charged only once.
+$opId = 'export:job-1042';
 try {
-    $usage = $client->recordUsage($key, 1);   // spend 1 credit, all or nothing
+    $usage = $client->recordUsage($key, 1, $opId);   // spend 1 credit, all or nothing
     echo 'Done. ', $usage->remaining ?? 'Unlimited', ' credits left', PHP_EOL;
 } catch (UsageExceededException $e) {
     echo 'Out of credits. Refill: ', $e->usage['resets_at'] ?? 'buy more', PHP_EOL;
@@ -294,7 +297,7 @@ try {
 ```
 
 - Check the key on this device first.
-- After a network error the credits may already be spent: read the balance before trying again.
+- Give each spend an operation id (op_id) and save it with the job first. After a network error, send the same op_id and amount again: within 7 days it is charged only once. A balance can’t tell you whether this job was charged.
 
 ## Remote variables
 
@@ -373,7 +376,7 @@ try {
 
 Tell the customer about a new version. Only a valid, active key is given the download link.
 
-In the dashboard: add the version and its download link on the Releases page.
+In the dashboard: on the Releases page, add the version and upload its file, or give an https download link with the file’s SHA-256 (required for a link: the SDK checks the download against it).
 
 ```php
 <?php
@@ -403,11 +406,21 @@ if ($update->updateAvailable) {
         echo 'Do not install it: ', $e->getMessage(), PHP_EOL;
     }
 } else {
-    echo 'You have the latest version.', PHP_EOL;
+    echo 'No update available for this license and channel.', PHP_EOL;
 }
 ```
 
 - The answer is signed, including “no update”. The download link is not: check its host and the file’s hash.
+- “No update” also means none this key may have: an empty channel, or a key whose updates ended (it keeps the versions released until then). For the second the answer carries updates_ended and updates_until (Node: updatesEnded, updatesUntil), not signed: offer a renewal.
+- A refusal from the server says why in its code: revoked, expired, blocked, not_in_beta, os_locked, hwid_limit or not_activated.
+
+## What's new in 2.1
+
+- **Floating seats:** the time left is counted by the server's clock, so a wrong computer clock can't end a seat.
+- **Offline credits:** copies of the app running together no longer lose each other's spends.
+- **Refused update checks and calls** carry the server's reason in the exception's `reason` (for example `not_in_beta`).
+- **Update checks** send the operating system, so a key locked to one OS gets its updates after an offline activation too.
+- **Returning an offline license** gives the code even when the file can't be deleted.
 
 ## Upgrading from 1.x
 

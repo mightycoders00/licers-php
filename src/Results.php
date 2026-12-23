@@ -84,6 +84,8 @@ final class Lease
     public $seatsMax;
     /** @var string|null From a license server: when its server file ends. No seat lasts beyond it. */
     public $notAfter;
+    /** @var int|null Seconds the seat has by the server's own clock (signed end minus signed issued_at). */
+    public $expiresIn;
 }
 
 /** Answer of LicenseClient::checkUpdate(). */

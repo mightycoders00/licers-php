@@ -1,6 +1,6 @@
 <?php
 /**
- * Licers for WordPress plugins, version 1.2.0. License: MIT. https://licers.com/sdk/wordpress
+ * Licers for WordPress plugins, version 1.2.1. License: MIT. https://licers.com/sdk/wordpress
  *
  * One file, no Composer. Copy it into your plugin and register it:
  *
@@ -29,7 +29,7 @@ defined( 'ABSPATH' ) || exit;
 if ( ! class_exists( 'Licers_WP_1_2_0', false ) ) :
 
 	final class Licers_WP_1_2_0 {
-		const VERSION = '1.2.0';
+		const VERSION = '1.2.1';
 
 		/** A signed yes is good for this long without a new one (a server outage, a blocked cron). */
 		const GRACE = 1209600; // 14 days
@@ -345,7 +345,7 @@ if ( ! class_exists( 'Licers_WP_1_2_0', false ) ) :
 			}
 			$n = bin2hex( random_bytes( 8 ) );
 			// The site id too, so the seller's device blocklist applies to updates as well.
-			list( $code, $d ) = $this->post( '/api/v1/update', array( 'key' => $s['key'], 'product_id' => $this->product, 'hwid' => $this->device(), 'current_version' => (string) $this->version, 'channel' => 'stable', 'nonce' => $n ) );
+			list( $code, $d ) = $this->post( '/api/v1/update', array( 'key' => $s['key'], 'product_id' => $this->product, 'hwid' => $this->device(), 'platform' => 'WordPress ' . get_bloginfo( 'version' ), 'current_version' => (string) $this->version, 'channel' => 'stable', 'nonce' => $n ) );
 			$out = array();
 			// Version 2 of the signed answer also covers the file's SHA-256; an update
 			// without one is not installed (the seller adds it to the release).

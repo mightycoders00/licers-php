@@ -11,7 +11,7 @@ namespace Licers;
 final class LicenseClient
 {
     /** This SDK's version, sent in the User-Agent. */
-    public const VERSION = '2.0.0';
+    public const VERSION = '2.1.0';
     /** The hosted Licers API. Change it with the api_url option (a local license server). */
     public const DEFAULT_API = 'https://licers.com';
     private const MAX_ANSWER = 1048576;
@@ -388,13 +388,24 @@ final class LicenseClient
         $l->seatsUsed = (int) ($seats['used'] ?? 0);
         $l->seatsMax = (int) ($seats['max'] ?? 0);
         $l->notAfter = $file !== null ? gmdate('Y-m-d\TH:i:s.000\Z', $file['expires_at']) : null;
+        $l->expiresIn = self::secondsLeft($d);
         return $l;
+    }
+
+    // How long a seat has by the server's own clock: its signed end minus its signed
+    // issued_at (both checked before this runs). A computer clock an hour off can't
+    // end the seat at once. null when either is missing.
+    private static function secondsLeft(array $d): ?int
+    {
+        $t = is_string($d['expires_at'] ?? null) ? strtotime($d['expires_at']) : false;
+        return $t !== false && is_int($d['issued_at'] ?? null) ? $t - $d['issued_at'] : null;
     }
 
     /**
      * One heartbeat. "held" is a signed renewal, "lost" a refusal or a forged answer,
      * "unconfirmed" no answer (which never extends a seat by itself).
-     * @return array{0:string,1:string|null} state and the new end
+     * @return array{0:string,1:string|null,2:int|null} state, the new end, and the seconds
+     *         left by the server's own clock
      */
     public function heartbeat(string $leaseId): array
     {
@@ -417,14 +428,16 @@ final class LicenseClient
             return ['lost', null];
         }
         $end = self::part($d['expires_at']);
-        // From a license server: never past the end of its signed file.
+        $left = self::secondsLeft($d);
+        // From a license server: never past the end of its signed file (a date, on this clock).
         if ($file !== null) {
             $fileEnd = gmdate('Y-m-d\TH:i:s.000\Z', $file['expires_at']);
             if ($end === '' || strcmp($end, $fileEnd) > 0) {
                 $end = $fileEnd;
             }
+            $left = $left === null ? $file['expires_at'] - time() : min($left, $file['expires_at'] - time());
         }
-        return ['held', $end];
+        return ['held', $end, $left];
     }
 
     /** Free a seat. Errors are ignored: the seat ends by itself. */
@@ -454,7 +467,9 @@ final class LicenseClient
     {
         $n = self::nonce();
         // The device id too: the seller's device blocklist applies to updates.
-        [$status, $d] = $this->post('/api/v1/update', $this->pinned(self::keyBody($key)) + ['current_version' => $currentVersion, 'channel' => $channel, 'nonce' => $n, 'hwid' => $this->device()]);
+        [$status, $d] = $this->post('/api/v1/update', $this->pinned(self::keyBody($key)) + ['current_version' => $currentVersion, 'channel' => $channel, 'nonce' => $n, 'hwid' => $this->device(),
+            // A key locked to one OS is checked against this, also on a device only ever activated offline.
+            'platform' => substr(PHP_OS_FAMILY . ' ' . php_uname('r'), 0, 60)]);
         if ($status !== 200) {
             throw self::refusal($d, 'Update check failed');
         }
@@ -683,24 +698,44 @@ final class LicenseClient
         return $s;
     }
 
-    // Read, change and write in one go (written whole, then moved into place).
+    // Read, change and write in one go (written whole, then moved into place), under a
+    // lock: copies of the app running together each read the same count and the last
+    // write won, so credits the others spent were never counted.
     private static function updateOfflineState(?string $dir, callable $change): bool
     {
-        $s = $change(self::offlineState($dir));
         $file = self::offlineStateFile($dir);
         $parent = dirname($file);
         if (!is_dir($parent) && !@mkdir($parent, 0700, true) && !is_dir($parent)) {
             return false;
         }
+        $lock = @fopen($file . '.lock', 'c');
+        if ($lock === false || !flock($lock, LOCK_EX)) {
+            return false;
+        }
+        try {
+            return self::writeOfflineState($file, $change(self::offlineState($dir)));
+        } finally {
+            flock($lock, LOCK_UN);
+            fclose($lock);
+        }
+    }
+
+    private static function writeOfflineState(string $file, array $s): bool
+    {
         $tmp = $file . '.' . getmypid() . '.' . bin2hex(random_bytes(4));
         $out = ['seen' => $s['seen'], 'pending' => (object) $s['pending'], 'returned' => array_values($s['returned']), 'credits_used' => (object) ($s['credits_used'] ?? [])];
         if (@file_put_contents($tmp, json_encode($out)) === false) {
             return false;
         }
         @chmod($tmp, 0600);
-        if (!@rename($tmp, $file)) {
-            @unlink($tmp);
-            return false;
+        // Windows refuses to replace a file another copy is reading at that moment:
+        // wait for the read to end (2 s at most).
+        for ($i = 0; !@rename($tmp, $file); $i++) {
+            if (PHP_OS_FAMILY !== 'Windows' || $i >= 200) {
+                @unlink($tmp);
+                return false;
+            }
+            usleep(10000);
         }
         return true;
     }
@@ -935,7 +970,9 @@ final class LicenseClient
      * Give an offline file back: the file is deleted and this machine won't take it again;
      * carry the return code to the activate page to free its device place for another
      * computer. Works for files made since return codes came in (they carry a grant id).
-     * The signature is checked first, so a stray file is never deleted by mistake.
+     * The signature is checked first, so a stray file is never deleted by mistake. A file
+     * that can't be deleted (in use, no permission) is refused on this machine all the same,
+     * so the code is still given.
      * @param array{activate_url?:string,state_dir?:string} $options
      */
     public static function returnOffline(string $publicKey, string $path, array $options = []): OfflineCode
@@ -959,9 +996,8 @@ final class LicenseClient
         if (!$saved) {
             throw new ConfigException('The return could not be saved in ' . dirname(self::offlineStateFile($dir)) . ': set LICERS_HWID_DIR to a folder the app can write.');
         }
-        if (@is_file($path) && !@unlink($path)) {
-            throw new ConfigException('The license file could not be deleted: ' . $path);
-        }
+        // From here this machine refuses the file, deleted or not: the customer must get the code.
+        @unlink($path);
         $code = self::makeCode('LCX1.', $ret);
         return new OfflineCode($code, self::codeUrl($options['activate_url'] ?? null, 'x', $code));
     }
@@ -1088,7 +1124,13 @@ final class LicenseClient
     private static function refusal(array $d, string $fallback): InvalidLicenseException
     {
         $msg = isset($d['error']) && is_string($d['error']) ? $d['error'] : $fallback;
-        return ($d['signed_out'] ?? null) === true ? new SignedOutException($msg) : new InvalidLicenseException($msg);
+        if (($d['signed_out'] ?? null) === true) {
+            return new SignedOutException($msg);
+        }
+        $e = new InvalidLicenseException($msg);
+        // The server's reason, when it gave one (not_in_beta, os_locked, not_activated...).
+        $e->reason = isset($d['code']) && is_string($d['code']) ? $d['code'] : null;
+        return $e;
     }
 
     /**

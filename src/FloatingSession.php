@@ -41,7 +41,7 @@ final class FloatingSession
         if ($lease->notAfter !== null && ($t = strtotime($lease->notAfter)) !== false) {
             $this->notAfter = self::clock() + ($t - time());
         }
-        $this->extend($lease->expiresAt);
+        $this->extend($lease->expiresAt, $lease->expiresIn);
     }
 
     public function __destruct()
@@ -59,9 +59,10 @@ final class FloatingSession
     public function keepAlive(): void
     {
         if ($this->lease !== null && self::clock() >= $this->next) {
-            [$state, $end] = $this->client->heartbeat($this->lease->leaseId);
+            $r = $this->client->heartbeat($this->lease->leaseId);
+            [$state, $end] = $r;
             if ($state === 'held') {
-                $this->extend((string) $end);
+                $this->extend((string) $end, $r[2] ?? null);
             } elseif ($state === 'lost') {
                 $this->lease = null;
                 $this->lost = 'The seat was taken back by the server.';
@@ -85,11 +86,13 @@ final class FloatingSession
         }
     }
 
-    // From the length the server gave, on a clock that can't be set back.
-    private function extend(string $end): void
+    // From the length the server gave, on a clock that can't be set back. $left is the
+    // time by the server's own clock (signed end minus signed issued_at): it wins over
+    // this computer's clock, which may be an hour off.
+    private function extend(string $end, ?int $left = null): void
     {
         $t = strtotime($end);
-        $raw = $t === false ? 2 * $this->interval : min($t - time(), 86400);
+        $raw = $left !== null ? min($left, 86400) : ($t === false ? 2 * $this->interval : min($t - time(), 86400));
         $left = max(0, $raw);
         // The seat lasts what the server signed plus the grace, never more (a short
         // lease is not stretched to the interval, and the grace of a lease already past
