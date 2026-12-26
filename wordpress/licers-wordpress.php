@@ -1,11 +1,11 @@
 <?php
 /**
- * Licers for WordPress plugins, version 1.2.1. License: MIT. https://licers.com/sdk/wordpress
+ * Licers for WordPress plugins, version 1.2.3. License: MIT. https://licers.com/sdk/wordpress
  *
  * One file, no Composer. Copy it into your plugin and register it:
  *
  *   require_once __DIR__ . '/licers-wordpress.php';
- *   $my_plugin_license = Licers_WP_1_2_0::register( array(
+ *   $my_plugin_license = Licers_WP_1_2_3::register( array(
  *       'file'           => __FILE__,                      // your main plugin file
  *       'public_key'     => 'YOUR_PUBLIC_KEY',             // safe to ship
  *       'product_id'     => 'YOUR_PRODUCT_ID',
@@ -23,13 +23,14 @@
  * that are hosted on wordpress.org, which have their own rules for updates.
  *
  * The class name carries the version, so two plugins can ship different versions.
+ * With a new version of this file, change the name in your plugin too (also in uninstall.php).
  */
 defined( 'ABSPATH' ) || exit;
 
-if ( ! class_exists( 'Licers_WP_1_2_0', false ) ) :
+if ( ! class_exists( 'Licers_WP_1_2_3', false ) ) :
 
-	final class Licers_WP_1_2_0 {
-		const VERSION = '1.2.1';
+	final class Licers_WP_1_2_3 {
+		const VERSION = '1.2.3';
 
 		/** A signed yes is good for this long without a new one (a server outage, a blocked cron). */
 		const GRACE = 1209600; // 14 days
@@ -354,7 +355,8 @@ if ( ! class_exists( 'Licers_WP_1_2_0', false ) ) :
 				$msg = implode( '|', array( 'pylicense.update.v2', $this->product, 'stable', $this->part( $d, 'update_available' ), $this->part( $d, 'version' ), $this->part( $d, 'filename' ), (string) (int) $this->part( $d, 'size' ), $sha, $n, (string) $d['issued_at_v2'] ) );
 				if ( $this->signature( $msg, $d['signature_v2'] ) && preg_match( '/^[0-9A-Za-z.+-]{1,40}$/', (string) $d['version'] ) ) {
 					$ok_sha = (bool) preg_match( '/^[0-9a-f]{64}$/', $sha );
-					$out    = array( 'version' => (string) $d['version'], 'package' => $ok_sha ? $this->package( isset( $d['download_url'] ) ? $d['download_url'] : '' ) : '', 'sha256' => $ok_sha ? $sha : '', 'notes' => isset( $d['notes'] ) && is_string( $d['notes'] ) ? substr( $d['notes'], 0, 20000 ) : '' );
+					// "v2.0.0" is 2.0.0: version_compare() would call it older than 1.0.0.
+					$out    = array( 'version' => preg_replace( '/^v/i', '', (string) $d['version'] ), 'package' => $ok_sha ? $this->package( isset( $d['download_url'] ) ? $d['download_url'] : '' ) : '', 'sha256' => $ok_sha ? $sha : '', 'notes' => isset( $d['notes'] ) && is_string( $d['notes'] ) ? substr( $d['notes'], 0, 20000 ) : '' );
 				}
 			}
 			set_transient( $this->option . '_update', $out, $out ? HOUR_IN_SECONDS : 10 * MINUTE_IN_SECONDS );
@@ -374,7 +376,7 @@ if ( ! class_exists( 'Licers_WP_1_2_0', false ) ) :
 				return $reply;
 			}
 			$r = $this->release( true );
-			if ( null === $r || '' === $r['package'] || '' === $r['sha256'] || ! version_compare( $r['version'], (string) $this->version, '>' ) ) {
+			if ( null === $r || '' === $r['package'] || '' === $r['sha256'] || ! version_compare( $r['version'], preg_replace( '/^v/i', '', (string) $this->version ), '>' ) ) {
 				return new WP_Error( 'licers_update', __( 'This update can not be installed: the license or the release could not be confirmed. Check the license and try again.' ) );
 			}
 			$package = $r['package'];
@@ -427,7 +429,7 @@ if ( ! class_exists( 'Licers_WP_1_2_0', false ) ) :
 				return $update;
 			}
 			// Also when it is not newer: WordPress then offers the automatic update switch.
-			return array( 'id' => $this->update_host . '/' . $this->slug, 'slug' => $this->slug, 'version' => $r['version'], 'url' => isset( $data['PluginURI'] ) ? esc_url_raw( $data['PluginURI'] ) : '', 'package' => version_compare( $r['version'], (string) $this->version, '>' ) ? $r['package'] : '' );
+			return array( 'id' => $this->update_host . '/' . $this->slug, 'slug' => $this->slug, 'version' => $r['version'], 'url' => isset( $data['PluginURI'] ) ? esc_url_raw( $data['PluginURI'] ) : '', 'package' => version_compare( $r['version'], preg_replace( '/^v/i', '', (string) $this->version ), '>' ) ? $r['package'] : '' );
 		}
 
 		public function details( $result, $action, $args ) {

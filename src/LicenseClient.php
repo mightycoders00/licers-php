@@ -11,7 +11,7 @@ namespace Licers;
 final class LicenseClient
 {
     /** This SDK's version, sent in the User-Agent. */
-    public const VERSION = '2.1.0';
+    public const VERSION = '2.1.1';
     /** The hosted Licers API. Change it with the api_url option (a local license server). */
     public const DEFAULT_API = 'https://licers.com';
     private const MAX_ANSWER = 1048576;
@@ -57,7 +57,7 @@ final class LicenseClient
             }
         }
         $this->pk = self::publicKey($publicKey);
-        $this->apiUrl = rtrim((string) ($options['api_url'] ?? self::DEFAULT_API), '/');
+        $this->apiUrl = self::safeApi(rtrim((string) ($options['api_url'] ?? self::DEFAULT_API), '/'), ($options['local_server'] ?? false) === true);
         $this->timeout = (float) ($options['timeout'] ?? 5);
         $this->productId = isset($options['product_id']) ? (string) $options['product_id'] : null;
         $this->appVersion = isset($options['app_version']) ? substr((string) $options['app_version'], 0, 40) : null;
@@ -68,6 +68,32 @@ final class LicenseClient
         if ($this->timeout <= 0) {
             throw new ConfigException('timeout must be more than 0');
         }
+    }
+
+    /** @var bool */
+    private static $warnedHttp = false;
+
+    /**
+     * The address calls go to. Licers itself is always reached over https; any other
+     * plain http address works, with one line in the error log, unless it is this
+     * computer or a license server on the customer's own network (local_server).
+     */
+    private static function safeApi(string $url, bool $localServer): string
+    {
+        if (!preg_match('~\Ahttp://(\[[^\]]*\]|[^/:?#]*)(?::80(?=[/?#]|\z))?(.*)\z~is', $url, $m)) {
+            return $url;
+        }
+        $host = strtolower($m[1]);
+        if ($host === 'licers.com' || substr($host, -11) === '.licers.com') {
+            return 'https://' . $host . $m[2];
+        }
+        if (!$localServer && $host !== 'localhost' && strncmp($host, '127.', 4) !== 0 && $host !== '[::1]' && !self::$warnedHttp) {
+            self::$warnedHttp = true;
+            if ((string) getenv('LICERS_NO_NOTICE') === '') {
+                error_log('[licers] api_url http://' . $host . ' is not encrypted: anyone on the network can read the license key. Use https://. A later version will refuse this address (a license server on your own network is fine: local_server).');
+            }
+        }
+        return $url;
     }
 
     // ---- validation ---------------------------------------------------------------
@@ -413,19 +439,21 @@ final class LicenseClient
         try {
             [$status, $d] = $this->post('/api/v1/heartbeat', ['lease_id' => $leaseId, 'nonce' => $n]);
         } catch (LicenseException $e) {
-            return ['unconfirmed', null];
+            return ['unconfirmed', null, null];
         }
         if ($status === 429) {
-            return ['unconfirmed', null];
+            return ['unconfirmed', null, null];
         }
         if ($status !== 200) {
-            return ['lost', null];
+            // Only Licers' own refusal ends the seat: JSON with an error. A firewall's or
+            // proxy's 403, empty or a page, says nothing about it (the signed end decides).
+            return [is_string($d['error'] ?? null) && trim($d['error']) !== '' ? 'lost' : 'unconfirmed', null, null];
         }
         try {
             $this->signed($d, ['pylicense.heartbeat.v1', $leaseId, $d['expires_at'] ?? null, $n], $n, 'Heartbeat', true);
             $file = $this->answerKey($d)[1];
         } catch (LicenseException $e) {
-            return ['lost', null];
+            return ['lost', null, null];
         }
         $end = self::part($d['expires_at']);
         $left = self::secondsLeft($d);
@@ -728,8 +756,14 @@ final class LicenseClient
             return false;
         }
         @chmod($tmp, 0600);
-        // Windows refuses to replace a file another copy is reading at that moment:
-        // wait for the read to end (2 s at most).
+        return self::replaceFile($tmp, $file);
+    }
+
+    // $tmp takes the place of $file; false when it can't ($tmp is gone then). Windows
+    // refuses to replace a file another copy is reading at that moment: wait for the
+    // read to end (2 s at most).
+    private static function replaceFile(string $tmp, string $file): bool
+    {
         for ($i = 0; !@rename($tmp, $file); $i++) {
             if (PHP_OS_FAMILY !== 'Windows' || $i >= 200) {
                 @unlink($tmp);
@@ -941,8 +975,10 @@ final class LicenseClient
         $token = self::readLicenseToken($response);
         $l = self::checkOffline(self::signedOffline($publicKey, $token), $options);
         $dir = $options['state_dir'] ?? null;
-        if ($l->nonce === null || !array_key_exists($l->nonce, self::offlineState($dir)['pending'])) {
-            throw self::refuse("This license file doesn't answer a request made on this computer (or it was already used). Make a new request code.", 'not_requested');
+        $nonce = $l->nonce;
+        $notRequested = "This license file doesn't answer a request made on this computer (or it was already used). Make a new request code.";
+        if ($nonce === null || !array_key_exists($nonce, self::offlineState($dir)['pending'])) {
+            throw self::refuse($notRequested, 'not_requested');
         }
         if ($l->activateBy !== null && time() > $l->activateBy) {
             throw self::refuse('This license file had to be put on the computer within 7 days of being made. Make a new request code.', 'activation_window');
@@ -951,18 +987,35 @@ final class LicenseClient
         if (!is_dir($parent) && !@mkdir($parent, 0700, true) && !is_dir($parent)) {
             throw new ConfigException('The license file could not be saved in ' . $parent);
         }
-        $tmp = $savePath . '.' . getmypid() . '.tmp';
-        $written = @file_put_contents($tmp, $token . "\n") !== false;
-        @chmod($tmp, 0600);
-        if (!$written || !@rename($tmp, $savePath)) {
+        $tmp = $savePath . '.' . getmypid() . '.' . bin2hex(random_bytes(4)) . '.tmp';
+        if (@file_put_contents($tmp, $token . "\n") !== strlen($token) + 1) {
             @unlink($tmp);
             throw new ConfigException('The license file could not be saved to ' . $savePath);
         }
-        $nonce = $l->nonce;
-        self::updateOfflineState($dir, static function (array $s) use ($nonce): array {
+        @chmod($tmp, 0600);
+        // The request is taken under the state's lock before the file goes in: of two
+        // copies of the app with the same answer, one gets it. A file that can't be put
+        // in place gives the request back.
+        $took = null;
+        $saved = self::updateOfflineState($dir, static function (array $s) use ($nonce, &$took): array {
+            $took = $s['pending'][$nonce] ?? null;
             unset($s['pending'][$nonce]);
             return $s;
         });
+        if (!$saved || $took === null) {
+            @unlink($tmp);
+            if ($saved) {
+                throw self::refuse($notRequested, 'not_requested');
+            }
+            throw new ConfigException('The answer could not be recorded in ' . dirname(self::offlineStateFile($dir)) . ': set LICERS_HWID_DIR to a folder the app can write.');
+        }
+        if (!self::replaceFile($tmp, $savePath)) {
+            self::updateOfflineState($dir, static function (array $s) use ($nonce, $took): array {
+                $s['pending'][$nonce] = $took;
+                return $s;
+            });
+            throw new ConfigException('The license file could not be saved to ' . $savePath);
+        }
         return $l;
     }
 
@@ -987,8 +1040,10 @@ final class LicenseClient
             throw self::refuse('This license file is older than return codes: ask the seller to free its place.', 'no_return');
         }
         $dir = $options['state_dir'] ?? null;
-        $ret = self::creditReport(['g' => $grant, 'l' => $lid, 'h' => !empty($d['hwid']) ? (string) $d['hwid'] : null, 't' => time()], $d, self::offlineState($dir));
-        $saved = self::updateOfflineState($dir, static function (array $s) use ($grant): array {
+        $ret = ['g' => $grant, 'l' => $lid, 'h' => !empty($d['hwid']) ? (string) $d['hwid'] : null, 't' => time()];
+        $saved = self::updateOfflineState($dir, static function (array $s) use ($grant, $d, &$ret): array {
+            // Counted under the lock: credits another copy spends right now are in it, or refused after it.
+            $ret = self::creditReport($ret, $d, $s);
             $s = self::dropCounts($s, $grant);
             $s['returned'] = array_slice(array_merge([$grant], array_values(array_filter($s['returned'], static function (string $g) use ($grant): bool { return $g !== $grant; }))), 0, 200);
             return $s;
@@ -1167,7 +1222,7 @@ final class LicenseClient
                 throw new SignatureException("The license server's file is not signed by this app's seller");
             }
             $j = json_decode((string) $url($parts[1]), true, 32, JSON_BIGINT_AS_STRING);
-            if (!is_array($j) || ($j['v'] ?? null) !== 1 || !is_int($j['seats'] ?? null) || !is_int($j['expires_at'] ?? null) || !is_string($j['server_pub'] ?? null)) {
+            if (!is_array($j) || ($j['v'] ?? null) !== 1 || !is_int($j['seats'] ?? null) || $j['seats'] < 1 || !is_string($j['product_id'] ?? null) || $j['product_id'] === '' || !is_int($j['expires_at'] ?? null) || !is_string($j['server_pub'] ?? null)) {
                 throw new SignatureException("The license server's file is damaged");
             }
             $key = base64_decode($j['server_pub'], true);
@@ -1292,19 +1347,41 @@ final class LicenseClient
             return [$status, $text];
         }
         $ctx = stream_context_create(['http' => ['method' => 'POST', 'header' => implode("\r\n", $headers), 'content' => $json, 'timeout' => $timeout, 'follow_location' => 0, 'ignore_errors' => true, 'protocol_version' => 1.1], 'ssl' => ['verify_peer' => true, 'verify_peer_name' => true]]);
+        $end = microtime(true) + $timeout;
         $h = @fopen($url, 'rb', false, $ctx);
         if ($h === false) {
             throw new NetworkException('Could not reach the license server');
         }
-        $text = stream_get_contents($h, self::MAX_ANSWER + 1);
-        if (is_string($text) && strlen($text) > self::MAX_ANSWER) {
-            fclose($h);
-            throw new ProtocolException("The license server's answer is too large");
+        // 'timeout' above is for one read: an answer sent a byte at a time would hold the
+        // app far longer, so the whole answer has to be here by the end of it.
+        $text = '';
+        while (!feof($h)) {
+            $left = $end - microtime(true);
+            if ($left <= 0) {
+                fclose($h);
+                throw new NetworkException('The license server did not finish its answer in time');
+            }
+            stream_set_timeout($h, (int) $left, (int) (($left - (int) $left) * 1000000));
+            // One byte, then what came with it: PHP waits for all it is asked for when the
+            // answer is chunked, however long that takes.
+            $chunk = fread($h, 1);
+            $more = is_string($chunk) && $chunk !== '' ? (int) (stream_get_meta_data($h)['unread_bytes'] ?? 0) : 0;
+            if ($more > 0) {
+                $chunk .= (string) fread($h, $more);
+            }
+            if ($chunk === false || ($chunk === '' && !empty(stream_get_meta_data($h)['timed_out']))) {
+                break;
+            }
+            $text .= $chunk;
+            if (strlen($text) > self::MAX_ANSWER) {
+                fclose($h);
+                throw new ProtocolException("The license server's answer is too large");
+            }
         }
         $meta = stream_get_meta_data($h);
         fclose($h);
         $first = isset($meta['wrapper_data'][0]) ? (string) $meta['wrapper_data'][0] : '';
-        if ($text === false || !empty($meta['timed_out']) || !preg_match('#^HTTP/\S+ (\d{3})#', $first, $m)) {
+        if (!empty($meta['timed_out']) || !preg_match('#^HTTP/\S+ (\d{3})#', $first, $m)) {
             throw new NetworkException('Could not reach the license server: no answer');
         }
         return [(int) $m[1], $text];

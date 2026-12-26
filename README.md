@@ -45,6 +45,7 @@ require __DIR__ . '/vendor/autoload.php';
 use Licers\LicenseClient;
 use Licers\LicenseException;
 use Licers\NetworkException;
+use Licers\ProtocolException;
 
 $client = new LicenseClient('YOUR_PUBLIC_KEY', [   // safe to ship inside your app
     'product_id' => 'YOUR_PRODUCT_ID',   // your product: refuses keys for your other products
@@ -54,9 +55,10 @@ $key = 'XXXX-XXXX-XXXX-XXXX';   // the customer's license key
 
 try {
     $result = $client->validate($key);
-} catch (NetworkException $e) {
-    // Offline, or the server is down. That is not "unlicensed": try again, or
-    // allow a few days since the last good check (validateCached does that).
+} catch (NetworkException | ProtocolException $e) {
+    // Offline, the server is down, or a proxy or Wi-Fi login page answered instead.
+    // That is not "unlicensed": try again, or allow a few days since the last good
+    // check (validateCached does that).
     echo 'Could not reach the license server. Please try again.', PHP_EOL;
     exit(1);
 } catch (LicenseException $e) {
@@ -413,6 +415,18 @@ if ($update->updateAvailable) {
 - The answer is signed, including “no update”. The download link is not: check its host and the file’s hash.
 - “No update” also means none this key may have: an empty channel, or a key whose updates ended (it keeps the versions released until then). For the second the answer carries updates_ended and updates_until (Node: updatesEnded, updatesUntil), not signed: offer a renewal.
 - A refusal from the server says why in its code: revoked, expired, blocked, not_in_beta, os_locked, hwid_limit or not_activated.
+
+## What's new in 2.1.1
+
+- An empty 403, or a page from a proxy or firewall, no longer ends a floating seat: only Licers' own refusal does.
+- **A plain `http://` address** in `api_url` works as before and is warned about once: anyone on the network can read the
+  license key. A later version will refuse it. `http://licers.com` becomes `https://` by itself, and a local license
+  server on your own network stays fine.
+- **A slow server** can no longer hold a call past the timeout without the cURL extension too.
+- **Returning an offline license** counts the credits other copies of the app spend at that moment.
+- **Taking an offline answer:** two copies of the app with the same answer can't both take it, a file that can't be saved
+  keeps the request open, and on Windows the save waits while another copy reads the file.
+- **The device id** stays one when several copies of the app start together for the first time.
 
 ## What's new in 2.1
 

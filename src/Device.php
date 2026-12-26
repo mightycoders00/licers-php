@@ -153,7 +153,11 @@ final class Device
         }
         $h = @fopen($file, 'xb');   // fails when another process was first
         if ($h === false) {
-            return $read() ?: $fresh;
+            // Another process made the file a moment ago and may still be writing it.
+            for ($i = 0; ($have = $read()) === '' && $i < 20 && is_file($file); $i++) {
+                usleep(50000);
+            }
+            return $have !== '' ? $have : $fresh;
         }
         fwrite($h, $fresh);
         fclose($h);
