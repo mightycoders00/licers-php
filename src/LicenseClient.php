@@ -11,7 +11,7 @@ namespace Licers;
 final class LicenseClient
 {
     /** This SDK's version, sent in the User-Agent. */
-    public const VERSION = '2.1.1';
+    public const VERSION = '2.2.0';
     /** The hosted Licers API. Change it with the api_url option (a local license server). */
     public const DEFAULT_API = 'https://licers.com';
     private const MAX_ANSWER = 1048576;
@@ -36,6 +36,9 @@ final class LicenseClient
     private static $noticed = [];
     /** @var array<string,array<string,mixed>> server files already checked */
     private $serverFiles = [];
+    /** Ids of seat checkouts whose answer never came, per key and device: the next lease()
+     *  sends the same id, so the server doesn't hold the seat a second time. */
+    private $seatAsks = [];
     /** @var bool api_url is a customer's own Licers License Server */
     private $localServer = false;
 
@@ -60,7 +63,7 @@ final class LicenseClient
         $this->apiUrl = self::safeApi(rtrim((string) ($options['api_url'] ?? self::DEFAULT_API), '/'), ($options['local_server'] ?? false) === true);
         $this->timeout = (float) ($options['timeout'] ?? 5);
         $this->productId = isset($options['product_id']) ? (string) $options['product_id'] : null;
-        $this->appVersion = isset($options['app_version']) ? substr((string) $options['app_version'], 0, 40) : null;
+        $this->appVersion = isset($options['app_version']) ? substr((string) $options['app_version'], 0, 60) : null;
         $this->hwid = isset($options['hwid']) ? substr((string) $options['hwid'], 0, 256) : null;
         $this->transport = $options['transport'] ?? null;
         $this->onNotice = $options['on_notice'] ?? null;
@@ -333,11 +336,21 @@ final class LicenseClient
     // ---- remote variables ----------------------------------------------------------
 
     /**
-     * Every remote variable this key may see (signature-checked).
+     * Every remote variable this key may see (signature-checked). One that is set but could
+     * not be read is missing, the same as one that was never set: readVariables() names it.
      * @param string[]|null $names
      * @return array<string,string>
      */
     public function getVariables(string $key, ?array $names = null): array
+    {
+        return $this->readVariables($key, $names)->values;
+    }
+
+    /**
+     * Like getVariables(), and says which variables are set but could not be read.
+     * @param string[]|null $names
+     */
+    public function readVariables(string $key, ?array $names = null): RemoteVariables
     {
         $hwid = $this->device();
         $n = self::nonce();
@@ -352,7 +365,8 @@ final class LicenseClient
         $b64 = self::part($d['vars_b64'] ?? null);
         $this->signed($d, ['pylicense.vars.v1', $d['product_id'] ?? null, $hwid, $b64, $n], $n, 'Variables');
         $this->checkProduct($d['product_id'] ?? null);
-        return array_map(static function ($v) { return is_string($v) ? $v : (is_scalar($v) ? self::part($v) : (string) json_encode($v)); }, self::decodeObject($b64, 'variables'));
+        $bad = is_array($d['unreadable'] ?? null) ? array_values(array_filter($d['unreadable'], 'is_string')) : [];
+        return new RemoteVariables(array_map(static function ($v) { return is_string($v) ? $v : (is_scalar($v) ? self::part($v) : (string) json_encode($v)); }, self::decodeObject($b64, 'variables')), $bad);
     }
 
     /** One remote variable, or the default when it isn't set for this key. */
@@ -390,9 +404,24 @@ final class LicenseClient
     public function lease(string $key): Lease
     {
         $hwid = $this->device();
+        $who = $key . "\n" . $hwid;
+        $ask = !empty($this->seatAsks[$who]) ? array_pop($this->seatAsks[$who]) : self::nonce() . self::nonce();
+        $settled = false; // whether the server's word on this checkout is known
+        try {
+            return $this->leaseOnce($key, $hwid, $ask, $settled);
+        } finally {
+            if (!$settled) {
+                $this->seatAsks[$who][] = $ask;
+            }
+        }
+    }
+
+    private function leaseOnce(string $key, string $hwid, string $ask, bool &$settled): Lease
+    {
         $n = self::nonce();
-        [$status, $d] = $this->post('/api/v1/lease', $this->pinned(self::keyBody($key) + ['hwid' => $hwid, 'nonce' => $n, 'platform' => substr(PHP_OS_FAMILY . ' ' . php_uname('r'), 0, 60)]));
+        [$status, $d] = $this->post('/api/v1/lease', $this->pinned(self::keyBody($key) + ['hwid' => $hwid, 'nonce' => $n, 'request_id' => $ask, 'platform' => substr(PHP_OS_FAMILY . ' ' . php_uname('r'), 0, 60)]));
         $error = isset($d['error']) && is_string($d['error']) ? $d['error'] : null;
+        $settled = $status >= 400 && $status < 500 && $error !== null;
         if ($status === 409) {
             throw new SeatUnavailableException($error ?: 'All concurrent sessions are in use');
         }
@@ -413,6 +442,7 @@ final class LicenseClient
         $l->interval = max(1, is_int($d['interval'] ?? null) ? $d['interval'] : 60);
         $l->seatsUsed = (int) ($seats['used'] ?? 0);
         $l->seatsMax = (int) ($seats['max'] ?? 0);
+        $settled = true;
         $l->notAfter = $file !== null ? gmdate('Y-m-d\TH:i:s.000\Z', $file['expires_at']) : null;
         $l->expiresIn = self::secondsLeft($d);
         return $l;
@@ -430,8 +460,8 @@ final class LicenseClient
     /**
      * One heartbeat. "held" is a signed renewal, "lost" a refusal or a forged answer,
      * "unconfirmed" no answer (which never extends a seat by itself).
-     * @return array{0:string,1:string|null,2:int|null} state, the new end, and the seconds
-     *         left by the server's own clock
+     * @return array{0:string,1:string|null,2:int|null,3?:int|null} state, the new end, the seconds
+     *         left by the server's own clock, and (from a license server) until its file ends
      */
     public function heartbeat(string $leaseId): array
     {
@@ -465,7 +495,7 @@ final class LicenseClient
             }
             $left = $left === null ? $file['expires_at'] - time() : min($left, $file['expires_at'] - time());
         }
-        return ['held', $end, $left];
+        return $file === null ? ['held', $end, $left] : ['held', $end, $left, $file['expires_at'] - time()];
     }
 
     /** Free a seat. Errors are ignored: the seat ends by itself. */
@@ -529,6 +559,8 @@ final class LicenseClient
         $u->size = $size;
         $u->downloadUrl = isset($d['download_url']) && is_string($d['download_url']) ? $d['download_url'] : null;
         $u->notes = isset($d['notes']) && is_string($d['notes']) ? $d['notes'] : null;
+        $u->updatesEnded = ($d['updates_ended'] ?? null) === true;
+        $u->updatesUntil = $u->updatesEnded && is_string($d['updates_until'] ?? null) ? $d['updates_until'] : null;
         return $u;
     }
 
@@ -697,12 +729,12 @@ final class LicenseClient
         return rtrim($dir !== null && $dir !== '' ? $dir : Device::dataDir(), '/\\') . '/offline_state.json';
     }
 
-    /** @return array{seen:int,pending:array<string,int>,returned:list<string>,credits_used:array<string,int>} */
+    /** @return array{seen:int,pending:array<string,int>,returned:list<string>,credits_used:array<string,int>,return_code:string|null} */
     private static function offlineState(?string $dir): array
     {
         $raw = @file_get_contents(self::offlineStateFile($dir));
         $j = is_string($raw) ? json_decode($raw, true) : null;
-        $s = ['seen' => 0, 'pending' => [], 'returned' => [], 'credits_used' => []];
+        $s = ['seen' => 0, 'pending' => [], 'returned' => [], 'credits_used' => [], 'return_code' => null];
         if (!is_array($j)) {
             return $s;
         }
@@ -717,6 +749,8 @@ final class LicenseClient
                 $s['returned'][] = $g;
             }
         }
+        // The last return's code, until a new file is activated.
+        $s['return_code'] = is_string($j['return_code'] ?? null) ? $j['return_code'] : null;
         // Offline credits used, per version of a file ("grant:issued_at").
         foreach (is_array($j['credits_used'] ?? null) ? $j['credits_used'] : [] as $k => $n) {
             if (is_int($n)) {
@@ -751,7 +785,7 @@ final class LicenseClient
     private static function writeOfflineState(string $file, array $s): bool
     {
         $tmp = $file . '.' . getmypid() . '.' . bin2hex(random_bytes(4));
-        $out = ['seen' => $s['seen'], 'pending' => (object) $s['pending'], 'returned' => array_values($s['returned']), 'credits_used' => (object) ($s['credits_used'] ?? [])];
+        $out = ['seen' => $s['seen'], 'pending' => (object) $s['pending'], 'returned' => array_values($s['returned']), 'credits_used' => (object) ($s['credits_used'] ?? []), 'return_code' => $s['return_code'] ?? null];
         if (@file_put_contents($tmp, json_encode($out)) === false) {
             return false;
         }
@@ -1000,6 +1034,9 @@ final class LicenseClient
         $saved = self::updateOfflineState($dir, static function (array $s) use ($nonce, &$took): array {
             $took = $s['pending'][$nonce] ?? null;
             unset($s['pending'][$nonce]);
+            if ($took !== null) {
+                $s['return_code'] = null;
+            }
             return $s;
         });
         if (!$saved || $took === null) {
@@ -1019,16 +1056,8 @@ final class LicenseClient
         return $l;
     }
 
-    /**
-     * Give an offline file back: the file is deleted and this machine won't take it again;
-     * carry the return code to the activate page to free its device place for another
-     * computer. Works for files made since return codes came in (they carry a grant id).
-     * The signature is checked first, so a stray file is never deleted by mistake. A file
-     * that can't be deleted (in use, no permission) is refused on this machine all the same,
-     * so the code is still given.
-     * @param array{activate_url?:string,state_dir?:string} $options
-     */
-    public static function returnOffline(string $publicKey, string $path, array $options = []): OfflineCode
+    /** @return array{0:array<string,mixed>,1:string,2:array<string,mixed>} the file's content, its id, and the start of its code */
+    private static function returnable(string $publicKey, string $path): array
     {
         if (!@is_file($path)) {
             throw new ConfigException('Pass the path of the license file to return: it is deleted.');
@@ -1039,11 +1068,53 @@ final class LicenseClient
         if ($grant === null || $lid === null) {
             throw self::refuse('This license file is older than return codes: ask the seller to free its place.', 'no_return');
         }
+        return [$d, $grant, ['g' => $grant, 'l' => $lid, 'h' => !empty($d['hwid']) ? (string) $d['hwid'] : null, 't' => time()]];
+    }
+
+    /**
+     * Ask first whether the file may be given back. Nothing changes on this machine: the
+     * activate page answers the code. Refused (the seller's rules, or the key's limit): the
+     * customer keeps the file. Promised (for 7 days): call returnOffline().
+     * @param array{activate_url?:string,state_dir?:string} $options
+     */
+    public static function createOfflineReturnCheck(string $publicKey, string $path, array $options = []): OfflineCode
+    {
+        [$d, , $body] = self::returnable($publicKey, $path);
+        $code = self::makeCode('LCQ1.', self::creditReport($body, $d, self::offlineState($options['state_dir'] ?? null)));
+        return new OfflineCode($code, self::codeUrl($options['activate_url'] ?? null, 'x', $code));
+    }
+
+    /**
+     * The code of the last returnOffline() on this machine, or null: show it again when the
+     * app was closed before the customer wrote it down. Kept until a new offline file is
+     * activated here.
+     * @param array{activate_url?:string,state_dir?:string} $options
+     */
+    public static function pendingOfflineReturn(array $options = []): ?OfflineCode
+    {
+        $code = self::offlineState($options['state_dir'] ?? null)['return_code'];
+        return $code !== null && strncmp($code, 'LCX1.', 5) === 0 ? new OfflineCode($code, self::codeUrl($options['activate_url'] ?? null, 'x', $code)) : null;
+    }
+
+    /**
+     * Give an offline file back: the file is deleted and this machine won't take it again;
+     * carry the return code to the activate page to free its device place for another
+     * computer. Works for files made since return codes came in (they carry a grant id).
+     * The signature is checked first, so a stray file is never deleted by mistake. A file
+     * that can't be deleted (in use, no permission) is refused on this machine all the same,
+     * so the code is still given, and kept (pendingOfflineReturn()). The seller's rules can
+     * refuse a return: ask first with createOfflineReturnCheck().
+     * @param array{activate_url?:string,state_dir?:string} $options
+     */
+    public static function returnOffline(string $publicKey, string $path, array $options = []): OfflineCode
+    {
+        [$d, $grant, $ret] = self::returnable($publicKey, $path);
         $dir = $options['state_dir'] ?? null;
-        $ret = ['g' => $grant, 'l' => $lid, 'h' => !empty($d['hwid']) ? (string) $d['hwid'] : null, 't' => time()];
-        $saved = self::updateOfflineState($dir, static function (array $s) use ($grant, $d, &$ret): array {
+        $code = '';
+        $saved = self::updateOfflineState($dir, static function (array $s) use ($grant, $d, $ret, &$code): array {
             // Counted under the lock: credits another copy spends right now are in it, or refused after it.
-            $ret = self::creditReport($ret, $d, $s);
+            $code = self::makeCode('LCX1.', self::creditReport($ret, $d, $s));
+            $s['return_code'] = $code;
             $s = self::dropCounts($s, $grant);
             $s['returned'] = array_slice(array_merge([$grant], array_values(array_filter($s['returned'], static function (string $g) use ($grant): bool { return $g !== $grant; }))), 0, 200);
             return $s;
@@ -1053,7 +1124,6 @@ final class LicenseClient
         }
         // From here this machine refuses the file, deleted or not: the customer must get the code.
         @unlink($path);
-        $code = self::makeCode('LCX1.', $ret);
         return new OfflineCode($code, self::codeUrl($options['activate_url'] ?? null, 'x', $code));
     }
 
@@ -1288,16 +1358,18 @@ final class LicenseClient
     {
         $json = json_encode($body, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
         $headers = ['Content-Type: application/json', 'Accept: application/json', 'User-Agent: licers-php/' . self::VERSION];
-        [$status, $text] = ($this->transport ?? [self::class, 'send'])($this->apiUrl . $path, (string) $json, $headers, $this->timeout);
+        $got = ($this->transport ?? [self::class, 'send'])($this->apiUrl . $path, (string) $json, $headers, $this->timeout);
+        [$status, $text] = $got;
         // Throttled is not refused, on every call (usage, variables, updates too):
         // a busy server must not tell a paying customer the key is invalid.
         if ($status === 429) {
+            $after = isset($got[2]) && preg_match('/^\s*(\d{1,9})\s*$/', (string) $got[2], $m) && (int) $m[1] > 0 ? (int) $m[1] : null;
             // The seller's quota text, when that is the reason, is kept.
             $q = json_decode((string) $text, true, 8);
             if (is_array($q) && ($q['code'] ?? null) === 'quota_exceeded' && is_string($q['error'] ?? null) && trim($q['error']) !== '') {
-                throw new RateLimitedException(preg_match('/^.{0,500}/us', $q['error'], $m) ? $m[0] : substr($q['error'], 0, 500), 'quota_exceeded');
+                throw new RateLimitedException(preg_match('/^.{0,500}/us', $q['error'], $m) ? $m[0] : substr($q['error'], 0, 500), 'quota_exceeded', $after);
             }
-            throw new RateLimitedException('The license server asked to slow down (HTTP 429). Try again in a minute.');
+            throw new RateLimitedException('The license server asked to slow down (HTTP 429). Try again in a minute.', null, $after);
         }
         if ($status >= 500) {
             throw new ServerException('The license server had an error (HTTP ' . $status . ')');
@@ -1329,10 +1401,12 @@ final class LicenseClient
         if (function_exists('curl_init')) {
             $c = curl_init($url);
             $text = '';
+            $after = null;
             curl_setopt_array($c, [
                 CURLOPT_POST => true, CURLOPT_POSTFIELDS => $json, CURLOPT_HTTPHEADER => array_merge($headers, ['Expect:']), CURLOPT_FOLLOWLOCATION => false,
                 CURLOPT_CONNECTTIMEOUT_MS => (int) ($timeout * 1000), CURLOPT_TIMEOUT_MS => (int) ($timeout * 1000), CURLOPT_NOSIGNAL => true, CURLOPT_SSL_VERIFYPEER => true, CURLOPT_SSL_VERIFYHOST => 2,
                 CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+                CURLOPT_HEADERFUNCTION => static function ($_, $line) use (&$after) { if (stripos($line, 'Retry-After:') === 0) { $after = trim(substr($line, 12)); } return strlen($line); },
                 CURLOPT_WRITEFUNCTION => static function ($_, $chunk) use (&$text) { $text .= $chunk; return strlen($text) > self::MAX_ANSWER ? 0 : strlen($chunk); },
             ]);
             $ok = curl_exec($c);
@@ -1344,7 +1418,7 @@ final class LicenseClient
             if ($ok === false || $status === 0) {
                 throw new NetworkException('Could not reach the license server: ' . ($error ?: 'no answer'));
             }
-            return [$status, $text];
+            return [$status, $text, $after];
         }
         $ctx = stream_context_create(['http' => ['method' => 'POST', 'header' => implode("\r\n", $headers), 'content' => $json, 'timeout' => $timeout, 'follow_location' => 0, 'ignore_errors' => true, 'protocol_version' => 1.1], 'ssl' => ['verify_peer' => true, 'verify_peer_name' => true]]);
         $end = microtime(true) + $timeout;
@@ -1384,7 +1458,13 @@ final class LicenseClient
         if (!empty($meta['timed_out']) || !preg_match('#^HTTP/\S+ (\d{3})#', $first, $m)) {
             throw new NetworkException('Could not reach the license server: no answer');
         }
-        return [(int) $m[1], $text];
+        $after = null;
+        foreach ((array) $meta['wrapper_data'] as $line) {
+            if (is_string($line) && stripos($line, 'Retry-After:') === 0) {
+                $after = trim(substr($line, 12));
+            }
+        }
+        return [(int) $m[1], $text, $after];
     }
 
     private static function publicKey(string $b64): string

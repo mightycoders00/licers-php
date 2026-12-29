@@ -353,7 +353,7 @@ if ( ! class_exists( 'Licers_WP_1_2_3', false ) ) :
 			if ( 200 === $code && isset( $d['issued_at_v2'], $d['signature_v2'], $d['nonce'], $d['version'] ) && is_int( $d['issued_at_v2'] ) && $d['nonce'] === $n && $this->part( $d, 'product_id' ) === $this->product ) {
 				$sha = $this->part( $d, 'sha256' );
 				$msg = implode( '|', array( 'pylicense.update.v2', $this->product, 'stable', $this->part( $d, 'update_available' ), $this->part( $d, 'version' ), $this->part( $d, 'filename' ), (string) (int) $this->part( $d, 'size' ), $sha, $n, (string) $d['issued_at_v2'] ) );
-				if ( $this->signature( $msg, $d['signature_v2'] ) && preg_match( '/^[0-9A-Za-z.+-]{1,40}$/', (string) $d['version'] ) ) {
+				if ( $this->signature( $msg, $d['signature_v2'] ) && preg_match( '/^[0-9A-Za-z.+-]{1,60}$/', (string) $d['version'] ) ) {
 					$ok_sha = (bool) preg_match( '/^[0-9a-f]{64}$/', $sha );
 					// "v2.0.0" is 2.0.0: version_compare() would call it older than 1.0.0.
 					$out    = array( 'version' => preg_replace( '/^v/i', '', (string) $d['version'] ), 'package' => $ok_sha ? $this->package( isset( $d['download_url'] ) ? $d['download_url'] : '' ) : '', 'sha256' => $ok_sha ? $sha : '', 'notes' => isset( $d['notes'] ) && is_string( $d['notes'] ) ? substr( $d['notes'], 0, 20000 ) : '' );

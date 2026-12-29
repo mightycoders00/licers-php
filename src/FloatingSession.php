@@ -24,7 +24,8 @@ final class FloatingSession
     private $interval;
     /** @var string|null */
     private $lost;
-    /** @var float|null from a license server: when its signed file ends (on clock()) */
+    /** @var float|null from a license server: when its signed file ends (on clock()); each heartbeat
+     *  brings the file in use now, so a renewed one moves the end */
     private $notAfter;
     /** @var int */
     public $seatsUsed;
@@ -62,6 +63,9 @@ final class FloatingSession
             $r = $this->client->heartbeat($this->lease->leaseId);
             [$state, $end] = $r;
             if ($state === 'held') {
+                if (isset($r[3])) {
+                    $this->notAfter = self::clock() + $r[3];
+                }
                 $this->extend((string) $end, $r[2] ?? null);
             } elseif ($state === 'lost') {
                 $this->lease = null;
@@ -102,7 +106,9 @@ final class FloatingSession
         // Nothing, not even the grace for a lost connection, runs past the server file.
         if ($this->notAfter !== null) {
             $this->deadline = min($this->deadline, $this->notAfter);
-            $this->next = min($this->next, $this->notAfter);
+            // Asked again halfway: a file renewed before the end is seen in time.
+            $toEnd = $this->notAfter - self::clock();
+            $this->next = min($this->next, self::clock() + ($toEnd > 2 ? $toEnd / 2 : $toEnd));
         }
     }
 

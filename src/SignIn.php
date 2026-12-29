@@ -75,15 +75,18 @@ final class SignIn
     public function wait(int $timeout = 0): string
     {
         $end = time() + ($timeout > 0 ? min($timeout, $this->expiresIn + 60) : $this->expiresIn + 60);
+        $hold = 0;   // a busy server (429) said how long to leave it alone: for the next wait only
         while (true) {
             // Never sleeps past the time the sign-in (or the caller) has left.
-            sleep(max(0, min($this->interval, 60, $end - time())));
+            sleep(max(0, min(max(min($this->interval, 60), $hold), $end - time())));
+            $hold = 0;
             try {
                 $t = $this->check();
                 if ($t !== null) {
                     return $t;
                 }
             } catch (NetworkException $e) {
+                $hold = $e instanceof RateLimitedException ? (int) $e->retryAfter : 0;
                 // retried until the code runs out
             }
             if (time() >= $end) {

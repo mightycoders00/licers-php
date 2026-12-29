@@ -88,6 +88,25 @@ final class Lease
     public $expiresIn;
 }
 
+/** Answer of LicenseClient::readVariables(). */
+final class RemoteVariables
+{
+    /** @var array<string,string> The variables this key may see, name to value. Signed. */
+    public $values;
+    /**
+     * @var string[] Variables that are set, but that the server could not read: they are missing
+     * from $values. NOT covered by the signature: for a message or your log, not for a decision.
+     */
+    public $unreadable;
+
+    /** @internal */
+    public function __construct(array $values, array $unreadable)
+    {
+        $this->values = $values;
+        $this->unreadable = $unreadable;
+    }
+}
+
 /** Answer of LicenseClient::checkUpdate(). */
 final class UpdateInfo
 {
@@ -109,6 +128,10 @@ final class UpdateInfo
     public $downloadUrl;
     /** @var string|null NOT covered by the signature. */
     public $notes;
+    /** @var bool A newer version exists but the key's end date has passed: a key with perpetual fallback keeps its versions, and renewing it brings updates back. NOT covered by the signature. */
+    public $updatesEnded = false;
+    /** @var string|null With $updatesEnded: when the key's updates ended (ISO 8601). */
+    public $updatesUntil;
 }
 
 /** The signed content of a verified offline .lic file. */

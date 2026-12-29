@@ -18,11 +18,14 @@ class RateLimitedException extends NetworkException
 {
     /** @var string|null The server's reason, when it gave one: "quota_exceeded" (the seller's monthly check quota is used up; the message is the seller's text). */
     public $reason = null;
+    /** @var int|null The wait the server asked for, in seconds, when it said one. */
+    public $retryAfter = null;
 
-    public function __construct(string $message, ?string $reason = null)
+    public function __construct(string $message, ?string $reason = null, ?int $retryAfter = null)
     {
         parent::__construct($message);
         $this->reason = $reason;
+        $this->retryAfter = $retryAfter;
     }
 }
 
